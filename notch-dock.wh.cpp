@@ -2,7 +2,7 @@
 // @id              notch-dock
 // @name            Notch Dock
 // @description     Replaces the taskbar with a pure black notch dock that grows out of the bottom edge, and a top notch: hover shows the time, click opens the controls.
-// @version         1.0.0
+// @version         1.0.1
 // @author          alyx
 // @github          https://github.com/humblestar507
 // @homepage        https://github.com/humblestar507/notch-dock
@@ -33,10 +33,9 @@ notifications, media playback, volume, settings, and system tray icons.
   always-visible modes, plus automatic fullscreen/game detection.
 - **Live Window Previews:** Hover any running app to grow a merged DWM live
   thumbnail tab directly out of the dock, seamlessly morphing from app to app.
-- **Built-in App Launcher (Start Menu):** Press the Start button or the `Win`
-  key to slide an integrated app launcher with instant search and pinned apps
-  straight out of the dock (can be toggled off in settings to keep the native
-  Windows Start menu).
+- **Start menu:** The Start button and the `Win` key open Windows Start by
+  default, with your existing pins, search, language, and accessibility settings.
+  An optional dock-style launcher is available in settings.
 - **Top Control Notch:** Hover the top-center edge to reveal the clock pill;
   click to expand media controls (SMTC with album art), volume slider, Wi-Fi,
   Bluetooth, notifications, settings, and live system tray icons.
@@ -81,8 +80,8 @@ window preview tabs, and an integrated multi-threaded Start menu launcher.
   $name: Hide the system taskbar
 - topIsland: true
   $name: Top notch
-- dockStartMenu: true
-  $name: Start menu in the dock style (slides out of the dock; button and Win key)
+- dockStartMenu: false
+  $name: Use the dock launcher instead of Windows Start
 - skipFullscreen: true
   $name: Stay hidden over fullscreen apps and games
 */
@@ -144,7 +143,7 @@ static bool g_hideNative = true;
 static bool g_topIsland = true;
 static bool g_topClock = false;
 static bool g_skipFullscreen = true;
-static bool g_replaceStartSetting = true;
+static bool g_replaceStartSetting = false;
 
 static void LoadSettings() {
     PCWSTR m = Wh_GetStringSetting(L"dockMode");
@@ -1762,7 +1761,8 @@ static std::vector<TrayIcon> g_tray;  // guarded by g_trayCs
 static CRITICAL_SECTION g_trayCs;
 static volatile LONG g_trayDirty = 0;
 static HHOOK g_trayHook = nullptr;
-static HWND g_trayWnd = nullptr;
+static std::atomic<HWND> g_trayWnd{nullptr};
+static ULONGLONG g_lastTrayQuery = 0;  // dock thread; coalesce user-initiated refreshes
 
 static void TrayOnMessage(const TrayMsg32* m, DWORD bytes) {
     NID32 n = {};
@@ -1795,9 +1795,13 @@ static void TrayOnMessage(const TrayMsg32* m, DWORD bytes) {
         }
         if (n.uFlags & kNIF_MESSAGE) t.cbMsg = n.uCallbackMessage;
         if (n.uFlags & kNIF_ICON) {
-            if (t.hicon) DestroyIcon(t.hicon);
-            t.hicon = n.hIcon ? CopyIcon((HICON)(ULONG_PTR)n.hIcon) : nullptr;
-            t.iconDirty = true;
+            HICON replacement = n.hIcon ? CopyIcon((HICON)(ULONG_PTR)n.hIcon) : nullptr;
+            // A failed copy isn't an instruction to erase the last good icon.
+            if (replacement || !n.hIcon) {
+                if (t.hicon) DestroyIcon(t.hicon);
+                t.hicon = replacement;
+                t.iconDirty = true;
+            }
         }
         if (n.uFlags & kNIF_TIP) t.tip.assign(n.szTip, wcsnlen(n.szTip, 128));
         if ((n.uFlags & kNIF_STATE) && (n.dwStateMask & 1)) t.hidden = (n.dwState & 1) != 0;
@@ -1852,37 +1856,58 @@ static bool IsShellHostPid(DWORD pid) {
     return shell;
 }
 
-static BOOL CALLBACK AskTrayProc(HWND h, LPARAM msg) {
+struct TrayRefreshRequest {
+    UINT msg;
+    std::unordered_map<DWORD, bool> shellPids;
+};
+
+static BOOL CALLBACK AskTrayProc(HWND h, LPARAM param) {
+    auto& request = *reinterpret_cast<TrayRefreshRequest*>(param);
     wchar_t cls[64];
     GetClassNameW(h, cls, 64);
     if (!wcscmp(cls, L"Windows.UI.Core.CoreWindow")) return TRUE;
     DWORD pid = 0;
     GetWindowThreadProcessId(h, &pid);
-    static std::unordered_map<DWORD, bool> cache;
+    auto& cache = request.shellPids; // PIDs can be reused between refreshes
     auto it = cache.find(pid);
     bool shell = it != cache.end() ? it->second : (cache[pid] = IsShellHostPid(pid));
-    if (!shell) PostMessageW(h, (UINT)msg, 0, 0);
+    if (!shell) PostMessageW(h, request.msg, 0, 0);
     return TRUE;
 }
 
-static void AskAppsForTrayIcons() {
-    EnumWindows(AskTrayProc, (LPARAM)RegisterWindowMessageW(L"TaskbarCreated"));
-}
-
-static void StartTray(HWND fakeOwner) {
-    InitializeCriticalSection(&g_trayCs);
-    g_trayWnd = FindWindowW(L"Shell_TrayWnd", nullptr);
+// Discover late registrations when the strip opens, not on every draw/poll.
+static void MaintainTray(bool requestRefresh) {
+    HWND tray = FindWindowW(L"Shell_TrayWnd", nullptr);
+    if (g_trayHook && tray != g_trayWnd.load()) {
+        g_trayWnd = nullptr;
+        UnhookWindowsHookEx(g_trayHook);
+        g_trayHook = nullptr;
+    }
     DWORD pid = 0;
-    DWORD tid = g_trayWnd ? GetWindowThreadProcessId(g_trayWnd, &pid) : 0;
-    if (tid && pid == GetCurrentProcessId()) {
+    DWORD tid = tray ? GetWindowThreadProcessId(tray, &pid) : 0;
+    if (!tid || pid != GetCurrentProcessId()) return; // never hook another process
+    if (!g_trayHook) {
+        g_trayWnd = tray;
         HMODULE mod = nullptr;
         GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
                            (LPCWSTR)(void*)&TrayHookProc, &mod);
         g_trayHook = SetWindowsHookExW(WH_CALLWNDPROC, TrayHookProc, mod, tid);
-        // apps answer "TaskbarCreated" by adding their icons again, which is how we learn the current set
-        if (g_trayHook) AskAppsForTrayIcons();
-        return;
+        if (!g_trayHook) { g_trayWnd = nullptr; return; }
+        g_lastTrayQuery = 0;
+        requestRefresh = true;
     }
+    ULONGLONG now = GetTickCount64();
+    if (requestRefresh && (!g_lastTrayQuery || now - g_lastTrayQuery >= 30000)) {
+        TrayRefreshRequest request{RegisterWindowMessageW(L"TaskbarCreated"), {}};
+        if (request.msg) EnumWindows(AskTrayProc, reinterpret_cast<LPARAM>(&request));
+        g_lastTrayQuery = now;
+    }
+}
+
+static void StartTray(HWND fakeOwner) {
+    InitializeCriticalSection(&g_trayCs);
+    MaintainTray(true);
+    if (g_trayHook) return;
     // outside explorer (test harness): a few stand-in icons, if asked for
     wchar_t b[8] = {};
     if (!GetEnvironmentVariableW(L"ND_FAKETRAY", b, 8)) return;
@@ -1983,7 +2008,20 @@ struct TrayView {
 static std::vector<TrayView> g_tv;  // dock thread copy
 static ULONGLONG g_trayLastClick = 0;
 static int g_trayLastIdx = -1;
-static const int TRAY_MAX = 30;
+static const int TRAY_MAX = 30;  // visible slots; on overflow the final slot pages forward
+static int g_trayPage = 0;
+static int TrayPageCount(int count) {
+    return count <= TRAY_MAX ? 1 : (count + TRAY_MAX - 2) / (TRAY_MAX - 1);
+}
+static int TrayPageStart() { return g_trayPage * (TRAY_MAX - 1); }
+static bool TrayPaged() { return (int)g_tv.size() > TRAY_MAX; }
+static int TrayPageItems() {
+    return min((int)g_tv.size() - TrayPageStart(), TrayPaged() ? TRAY_MAX - 1 : TRAY_MAX);
+}
+static void NextTrayPage() {
+    g_trayPage = (g_trayPage + 1) % TrayPageCount((int)g_tv.size());
+    g_trayLastIdx = -1;
+}
 
 static bool PullTray() {
     if (!InterlockedExchange(&g_trayDirty, 0)) return false;
@@ -1991,7 +2029,10 @@ static bool PullTray() {
     std::vector<TrayView> nv;
     EnterCriticalSection(&g_trayCs);
     for (auto& t : g_tray) {
-        if (t.hidden || !t.hicon || !IsWindow(t.hwnd) || (int)nv.size() >= TRAY_MAX) continue;
+        if (t.hidden || !t.hicon || !IsWindow(t.hwnd)) continue;
+        DWORD ownerPid = 0;
+        GetWindowThreadProcessId(t.hwnd, &ownerPid);
+        if (t.pid && t.pid != ownerPid) continue;
         TrayView v;
         v.hwnd = t.hwnd;
         v.id = t.id;
@@ -2012,7 +2053,8 @@ static bool PullTray() {
     }
     LeaveCriticalSection(&g_trayCs);
     for (auto& o : g_tv) delete o.bmp;
-    g_tv = nv;
+    g_tv.swap(nv);
+    g_trayPage = min(g_trayPage, TrayPageCount((int)g_tv.size()) - 1);
     return true;
 }
 
@@ -2078,7 +2120,7 @@ static Spring g_tw, g_th, g_trayX;
 static bool g_trayOpen = false;
 static int g_topState = 0;
 static ULONGLONG g_topDwell = 0, g_topLeave = 0;
-enum { Z_WIFI = 0, Z_BT, Z_NOTIF, Z_GEAR, Z_TRAY, Z_PREV, Z_PLAY, Z_NEXT, Z_MUTE, Z_SLIDER, Z_COUNT };
+enum { Z_WIFI = 0, Z_BT, Z_NOTIF, Z_GEAR, Z_TRAY, Z_PREV, Z_PLAY, Z_NEXT, Z_MUTE, Z_SLIDER, Z_TRAYPAGE, Z_COUNT };
 static float g_hz[Z_COUNT] = {}, g_pz[Z_COUNT] = {};
 static float g_thz[TRAY_MAX] = {};
 static int g_topHover = -1, g_topPress = -1;
@@ -2088,7 +2130,7 @@ static int g_lastMinute = -1;
 
 static bool TopActive() { return g_topIsland && !g_fullscreen && !g_nativeTemp; }
 
-static int TrayCols() { return max(1, ((int)g_tv.size() + TRAY_ROWS - 1) / TRAY_ROWS); }
+static int TrayCols() { return max(1, (min(TRAY_MAX, (int)g_tv.size()) + TRAY_ROWS - 1) / TRAY_ROWS); }
 static float TrayW() { return TRAY_LPAD + TRAY_RPAD + TrayCols() * TRAY_CELL; }
 
 static void SetTopTargets() {
@@ -2177,9 +2219,11 @@ static int HitTop(int x, int y) {
     Gdiplus::RectF sl = L.slider;
     sl.Inflate(6 * L.s, 2 * L.s);
     if (sl.Contains(p)) return Z_SLIDER;
-    if (g_trayOpen && TrayProgress() > 0.9f)
-        for (int i = 0; i < (int)g_tv.size(); i++)
-            if (TrayCell(L, i).Contains(p)) return Z_COUNT + i;
+    if (g_trayOpen && TrayProgress() > 0.9f) {
+        if (TrayPaged() && TrayCell(L, TRAY_MAX - 1).Contains(p)) return Z_TRAYPAGE;
+        for (int slot = 0; slot < TrayPageItems(); ++slot)
+            if (TrayCell(L, slot).Contains(p)) return Z_COUNT + TrayPageStart() + slot;
+    }
     return -1;
 }
 
@@ -2335,7 +2379,7 @@ static int g_lnHover = -1, g_lnPress = -1, g_lnSel = -1;
 static int g_lnBtnHover = 0, g_lnBtnPress = 0;  // 0 = none, 1 = restart, 2 = shutdown, 3 = clear search
 static float g_lnBtnHz[2] = {};
 static bool g_lnScrollDrag = false, g_lnScrollHover = false;
-static const float LW = 520, LH = 500, LPAD = 25, LCELL_W = 94, LCELL_H = 82, LGRID_TOP = 66, LICON = 34, LHDR = 28, LSEC_GAP = 12;
+static const float LW = 520, LH = 500, LPAD = 25, LCELL_W = 94, LCELL_H = 94, LGRID_TOP = 66, LICON = 34, LHDR = 30, LSEC_GAP = 12;
 static const int LCOLS = 5;
 
 // apps pinned to the Start menu (ids from shell:AppsFolder), kept in the mod's own storage
@@ -2355,13 +2399,9 @@ static bool EndsWith(const std::wstring& s, const std::wstring& t) {
     return s.size() >= t.size() && s.compare(s.size() - t.size(), t.size(), t) == 0;
 }
 
-// manuals, uninstallers and web links clutter the Start "All apps" list
-static bool JunkApp(const std::wstring& lname, const std::wstring& lid) {
-    static PCWSTR words[] = {L"uninstall", L"readme", L"read me", L"manual", L"user guide", L"documentation",
-                             L"website", L"web site", L"help", L"license", L"changelog", L"release notes",
-                             L"faq", L"\u0443\u0434\u0430\u043b\u0438\u0442\u044c", L"tutorial"};
-    for (PCWSTR w : words)
-        if (lname.find(w) != std::wstring::npos) return true;
+// Skip document shortcuts by type, not words in localized application names
+// (e.g. "Get Help" is an actual Windows application).
+static bool LauncherDocument(const std::wstring& lid) {
     static PCWSTR exts[] = {L".url", L".txt", L".pdf", L".chm", L".htm", L".html", L".rtf", L".ini"};
     for (PCWSTR e : exts)
         if (EndsWith(lid, e)) return true;
@@ -2494,7 +2534,7 @@ static DWORD WINAPI LauncherScanThread(LPVOID p) {
                     a->name = n;
                     a->id = id;
                     a->lname = LowerW(a->name);
-                    if (!a->name.empty() && !JunkApp(a->lname, LowerW(a->id))) fresh->push_back(a);
+                    if (!a->name.empty() && !a->id.empty() && !LauncherDocument(LowerW(a->id))) fresh->push_back(a);
                     else delete a;
                 }
                 if (n) CoTaskMemFree(n);
@@ -2512,11 +2552,18 @@ static DWORD WINAPI LauncherScanThread(LPVOID p) {
         delete fresh;
         return 0;
     }
-    std::sort(fresh->begin(), fresh->end(), [](LApp* a, LApp* b) { return a->lname < b->lname; });
+    std::sort(fresh->begin(), fresh->end(), [](LApp* a, LApp* b) {
+        int cmp = CompareStringEx(LOCALE_NAME_USER_DEFAULT, NORM_IGNORECASE | SORT_DIGITSASNUMBERS,
+                                  a->name.c_str(), -1, b->name.c_str(), -1, nullptr, nullptr, 0);
+        if (cmp == CSTR_LESS_THAN || cmp == CSTR_GREATER_THAN) return cmp == CSTR_LESS_THAN;
+        if (!cmp && a->lname != b->lname) return a->lname < b->lname;
+        return a->id < b->id;
+    });
     std::vector<LApp*> uniq;
+    std::unordered_map<std::wstring, bool> seenIds;
     uniq.reserve(fresh->size());
     for (LApp* a : *fresh) {
-        if (!uniq.empty() && uniq.back()->lname == a->lname) {
+        if (!seenIds.emplace(LowerW(a->id), true).second) {
             delete a;
             continue;
         }
@@ -2900,8 +2947,8 @@ static void RenderLauncher(Gdiplus::Graphics& g, float open) {
             SolidBrush cb(Fade(white, 0.85f * a));
             g.FillRectangle(&cb, RectF(tr.X - 2.0f * s, L.search.Y + 9 * s, 1.3f * s, L.search.Height - 18 * s));
         }
-        Text(g, L"Search", g_ffText, 13 * s, RectF(tr.X + 2 * s, tr.Y, tr.Width - 2 * s, tr.Height),
-             Fade(white, 0.35f * a));
+        Text(g, L"Search apps", g_ffText, 14 * s, RectF(tr.X + 2 * s, tr.Y, tr.Width - 2 * s, tr.Height),
+             Fade(white, 0.68f * a));
     } else {
         Text(g, g_query + (caretVis ? L"|" : L""), g_ffText, 13 * s, tr, Fade(white, 0.92f * a));
         float cx = L.btnClear.X + L.btnClear.Width / 2, cy = L.btnClear.Y + L.btnClear.Height / 2;
@@ -2953,16 +3000,22 @@ static void RenderLauncher(Gdiplus::Graphics& g, float open) {
         float rw = (LW - LPAD * 2 - 8) * s;
         if (g_lnPin > 0) {
             RectF hp(lx, L.gridTop + (2 - g_lnScroll) * s, 160 * s, (LHDR - 4) * s);
-            Text(g, L"Pinned", g_ffSemi, 11.0f * s, hp, Fade(white, 0.42f * a));
+            Text(g, L"Pinned", g_ffSemi, 13.0f * s, hp, Fade(white, 0.83f * a));
             float sepY = L.gridTop + (LPinH() - LSEC_GAP * 0.55f - g_lnScroll) * s;
             SolidBrush sb(Color(A8(0.08f * a), 255, 255, 255));
             g.FillRectangle(&sb, RectF(lx, roundf(sepY), rw, 1.0f * s));
         }
         RectF ha(lx, L.gridTop + (LPinH() + 2 - g_lnScroll) * s, 160 * s, (LHDR - 4) * s);
-        Text(g, L"All apps", g_ffSemi, 11.0f * s, ha, Fade(white, 0.42f * a));
+        Text(g, L"All apps", g_ffSemi, 13.0f * s, ha, Fade(white, 0.83f * a));
     }
     int n = g_lIconPx > 0 ? g_lIconPx : (int)lroundf(LICON * s);
     g.SetInterpolationMode(InterpolationModeBilinear);
+    Font labelFont(g_ffText, 12.5f * s, FontStyleRegular, UnitPixel);
+    StringFormat labelFormat;
+    labelFormat.SetAlignment(StringAlignmentCenter);
+    labelFormat.SetLineAlignment(StringAlignmentNear);
+    labelFormat.SetFormatFlags(StringFormatFlagsLineLimit);
+    labelFormat.SetTrimming(StringTrimmingEllipsisCharacter);
     for (int i = 0; i < (int)g_lview.size(); i++) {
         RectF c = LCell(L, i);
         if (c.GetBottom() < L.gridTop - 4 * s || c.Y > L.gridBottom + 4 * s) continue;
@@ -2986,8 +3039,9 @@ static void RenderLauncher(Gdiplus::Graphics& g, float open) {
                 Text(g, ap->name.substr(0, 1), g_ffSemi, n * 0.42f, ir, Fade(white, 0.80f * a), StringAlignmentCenter);
             }
         }
-        Text(g, ap->name, g_ffText, 10.5f * s, RectF(c.X + 4 * s, c.Y + 50 * s, c.Width - 8 * s, 18 * s),
-             Fade(white, ((hov || sel) ? 0.96f : 0.72f) * a), StringAlignmentCenter);
+        RectF label(roundf(c.X + 2 * s), roundf(c.Y + 48 * s), c.Width - 4 * s, 38 * s);
+        SolidBrush labelBrush(Fade(white, ((hov || sel) ? 1.0f : 0.90f) * a));
+        g.DrawString(ap->name.c_str(), -1, &labelFont, label, &labelFormat, &labelBrush);
     }
     g.SetInterpolationMode(InterpolationModeHighQualityBicubic);
     if (g_lview.empty())
@@ -3781,9 +3835,17 @@ static void RenderTop() {
                  Fade(white, 0.35f * ta), StringAlignmentCenter);
         }
         int n = (int)lroundf(16 * s);
-        for (int i = 0; i < (int)g_tv.size(); i++) {
-            RectF c = TrayCell(L, i);
-            float hv = i < TRAY_MAX ? g_thz[i] : 0;
+        if (TrayPaged()) {
+            RectF c = TrayCell(L, TRAY_MAX - 1);
+            HoverPlate(g, c, g_hz[Z_TRAYPAGE], g_pz[Z_TRAYPAGE], ta, 8 * s);
+            std::wstring page = std::to_wstring(g_trayPage + 1) + L"/" +
+                                std::to_wstring(TrayPageCount((int)g_tv.size()));
+            Text(g, page, g_ffSemi, 10 * s, c, Fade(white, 0.8f * ta), StringAlignmentCenter);
+        }
+        for (int slot = 0; slot < TrayPageItems(); ++slot) {
+            int i = TrayPageStart() + slot;
+            RectF c = TrayCell(L, slot);
+            float hv = g_thz[slot];
             if (hv > 0.01f) FillRound(g, Color(A8((0.06f + 0.04f * hv) * hv * ta), 255, 255, 255), RectF(c.X + 2 * s, c.Y + 2 * s, c.Width - 4 * s, c.Height - 4 * s), 9 * s);
             if (g_tv[i].bmp)
                 DrawBitmapAlpha(g, g_tv[i].bmp, RectF(roundf(c.X + (c.Width - n) / 2), roundf(c.Y + (c.Height - n) / 2), (float)n, (float)n), ta);
@@ -3935,6 +3997,7 @@ static void TopLogic(ULONGLONG now, POINT pt, const RECT& mon) {
             g_nextNetRead = now + 3000;
         }
         if (g_topState == 2 && g_trayOpen && now >= g_nextTrayCheck) {
+            MaintainTray(false);  // reattach if Explorer replaced its tray window
             InterlockedExchange(&g_trayDirty, 1);  // drops icons of apps that quit without saying so
             g_nextTrayCheck = now + 2000;
         }
@@ -4056,7 +4119,7 @@ static bool StepTop(float dt) {
         anim |= Follow(g_hz[i], g_topHover == i ? 1.0f : 0.0f, dt, 14);
         anim |= Follow(g_pz[i], g_topPress == i ? 1.0f : 0.0f, dt, 26);
     }
-    for (int i = 0; i < TRAY_MAX; i++) anim |= Follow(g_thz[i], g_topHover == Z_COUNT + i ? 1.0f : 0.0f, dt, 14);
+    for (int i = 0; i < TRAY_MAX; i++) anim |= Follow(g_thz[i], g_topHover == Z_COUNT + TrayPageStart() + i ? 1.0f : 0.0f, dt, 14);
     return anim;
 }
 
@@ -4465,10 +4528,12 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     case Z_GEAR: Run(L"ms-settings:"); break;
                     case Z_TRAY:
                         g_trayOpen = !g_trayOpen;
+                        if (g_trayOpen) { g_trayPage = 0; MaintainTray(true); }
                         InterlockedExchange(&g_trayDirty, 1);
                         PullTray();
                         SetTopTargets();
                         break;
+                    case Z_TRAYPAGE: NextTrayPage(); break;
                     case Z_PREV: MediaCommand(0); break;
                     case Z_PLAY: MediaCommand(1); break;
                     case Z_NEXT: MediaCommand(2); break;
