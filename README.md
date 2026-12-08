@@ -16,7 +16,7 @@ Inspired by the Camera Control overlay on iPhone and macOS's notch aesthetic, **
 - **Critically-Damped Spring Physics:** Frame-rate-independent animations (60 Hz to 165+ Hz) with zero bounce or jitter.
 - **Smart Auto-Hide:** Stay visible on an open desktop and automatically tuck away only when the active window overlaps the dock (plus full auto-hide, always-visible, and fullscreen/game suppression).
 - **Merged Live Window Previews:** Hovering a running app grows a live DWM thumbnail tab out of the dock using smooth signed-distance-field (`SDF`) filleting — even when hanging past the left or right edge of the dock.
-- **Instant Built-in Start Launcher:** Multi-threaded background icon preloading and instant search right out of the dock (can be toggled off in settings to use the native Windows Start menu).
+- **Instant Built-in Start Launcher:** 5-column grid with multi-threaded background icon preloading, instant search, full keyboard navigation (`Arrows`, `Tab`, `Enter`, `Esc`, `Ctrl+Backspace`, `Ctrl+V`), interactive overlay scrollbar, soft edge fades, and quick Restart / Shut down buttons (can be toggled off in settings to use the native Windows Start menu).
 - **Top Control Island:** Media controls, scroll-wheel volume adjustment, battery indicator, Wi-Fi/Bluetooth/Notification shortcuts, and an expandable live system tray strip.
 - **Zero External Dependencies:** Single-file C++20 Windhawk mod (`notch-dock.wh.cpp`), DPI-aware across any resolution and scaling factor.
 
