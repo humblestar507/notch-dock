@@ -1,30 +1,35 @@
-# Notch Dock for Windows (Windhawk Mod)
+# Notch Dock for Windows
 
-A fluid, pure-black replacement for the Windows taskbar and system tray, built as a native C++ [Windhawk](https://windhawk.net/) mod for `explorer.exe`.
+Notch Dock is a single-file C++ [Windhawk](https://windhawk.net/) mod for Windows Explorer. It puts running apps along the bottom edge and media and system controls at the top.
 
-Inspired by the Camera Control overlay on iPhone and macOS's notch aesthetic, **Notch Dock** splits the taskbar into two minimal, spring-animated surfaces that grow organically out of your screen edges with soft Bezier shoulders:
+![Top panel with media playback and volume controls](images/top-notch.png)
 
-1. **Bottom Notch Dock** - pinned & running apps, live DWM window thumbnails that seamlessly melt into the dock contour, and a Start button that opens Windows Start by default.
-2. **Top Control Notch** — hover the top-center edge to peek at the time; click to expand media playback (SMTC + album art), volume slider, Wi-Fi, Bluetooth, notifications, quick settings, and live system tray icons.
+Hover at the top center to see the clock and current artwork. Click to open the panel. Controls fade into place and brighten on hover. Changing tracks or adjusting volume leaves the panel closed.
 
-![Bottom Notch Dock with Live Window Preview](images/dock.png)
+![Dock with fixed Start button](images/dock.png)
 
-![Top Control Notch](images/top-notch.png)
+## Dock and Start
 
-## Features
+- Start stays at the left edge. Drag other apps to reorder them.
+- Hover over a running app for a live DWM preview. Icons keep their size and position.
+- Choose smart hide, auto-hide or always visible. Fullscreen suppression is available in settings.
+- Windows Start is the default. Turn on **Use the dock launcher instead of Windows Start** for pinned shortcuts, a full-width application list and keyboard search.
 
-- **Critically-Damped Spring Physics:** Frame-rate-independent animations (60 Hz to 165+ Hz) with zero bounce or jitter.
-- **Smart Auto-Hide:** Stay visible on an open desktop and automatically tuck away only when the active window overlaps the dock (plus full auto-hide, always-visible, and fullscreen/game suppression).
-- **Merged Live Window Previews:** Hovering a running app grows a live DWM thumbnail tab out of the dock using smooth signed-distance-field (`SDF`) filleting — even when hanging past the left or right edge of the dock.
-- **Start menu:** Use Windows Start with your usual pins, search, system language, and keyboard navigation. To use the optional five-column launcher instead, enable **Use the dock launcher instead of Windows Start**. Its labels wrap and its app list sorts using the Windows locale.
-- **Top Control Island:** Media controls, scroll-wheel volume adjustment, battery indicator, Wi-Fi/Bluetooth/Notification shortcuts, and an expandable live system tray strip.
-- **Zero External Dependencies:** Single-file C++20 Windhawk mod (`notch-dock.wh.cpp`), DPI-aware across any resolution and scaling factor.
+![Optional launcher with pinned shortcuts and app list](images/launcher.png)
 
-## Installation (via Windhawk)
+The previews above use sample apps and media.
+
+## Install
 
 1. Install [Windhawk](https://windhawk.net/).
-2. Open Windhawk and search for **Notch Dock** in the Mods catalog *(or click **Create a new mod** in the bottom-right corner, paste the contents of [`notch-dock.wh.cpp`](notch-dock.wh.cpp), and click **Compile Mod**)*.
-3. Customize behavior anytime under the mod's **Settings** tab.
+2. Download the [latest release](https://github.com/humblestar507/notch-dock/releases/latest) or open the [source](notch-dock.wh.cpp).
+3. In Windhawk, choose **Create a new mod**, replace the template with the full source and select **Compile Mod**.
+
+The [Windhawk submission](https://github.com/ramensoftware/windhawk-mods/pull/8454) is separate. Its external catalog listing can contain an earlier revision.
+
+**Taskbar behavior** - Hiding the native taskbar enables Windows auto-hide. The mod saves the previous setting per user and restores it when unloaded.
+
+**Activity HUD** - Optional cards show AC connection, Bluetooth audio connections and legacy tray balloons. Battery percentages depend on device support. The download line covers current-user BITS downloads with a known size. Windows may show its own system volume indicator.
 
 ## Controls
 

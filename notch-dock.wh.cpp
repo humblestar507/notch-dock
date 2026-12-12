@@ -2,13 +2,13 @@
 // @id              notch-dock
 // @name            Notch Dock
 // @description     Replaces the taskbar with a pure black notch dock that grows out of the bottom edge, and a top notch: hover shows the time, click opens the controls.
-// @version         1.0.1
+// @version         1.2.1
 // @author          alyx
 // @github          https://github.com/humblestar507
 // @homepage        https://github.com/humblestar507/notch-dock
 // @include         explorer.exe
 // @architecture    x86-64
-// @compilerOptions -DWIN32_LEAN_AND_MEAN -lgdiplus -lgdi32 -luser32 -ladvapi32 -ldwmapi -lshell32 -lshlwapi -lole32 -loleaut32 -luuid -lpropsys -lwlanapi -liphlpapi -lversion -lruntimeobject -lshcore
+// @compilerOptions -DWIN32_LEAN_AND_MEAN -lgdiplus -lgdi32 -luser32 -ladvapi32 -ldwmapi -lshell32 -lshlwapi -lole32 -loleaut32 -luuid -lpropsys -lwlanapi -liphlpapi -lversion -lruntimeobject -lshcore -lbthprops -lsetupapi
 // @license         MIT
 // ==/WindhawkMod==
 
@@ -57,12 +57,15 @@ the mod enables Windows' taskbar auto-hide (`ABM_SETSTATE`) so maximized windows
 can use the full screen area, and restores your previous setting when unloaded
 (including automatic per-user recovery on next load after an unclean Explorer exit).
 
-**How this differs from other dock/island mods:** Unlike *Mac Island & Dock*,
-*MacOS Style Dock*, or media-only Dynamic Island mods (which restyle the native
-taskbar or render floating translucent macOS pills), Notch Dock replaces the
-entire shell chrome with a custom pure-black GDI+/SDF renderer whose surfaces
-fuse directly into the screen edges with concave shoulders, SDF-melted live DWM
-window preview tabs, and an integrated multi-threaded Start menu launcher.
+**Activity HUD** - Hover at the top to see the clock and current cover.
+Playback and track changes never open the notch. Click to expand the controls.
+AC power, Bluetooth audio and tray balloons can show temporary cards.
+The download line covers BITS transfers with a known size.
+
+**Design** - Notch Dock draws black panels along the screen edges using GDI+.
+Live DWM previews join the dock with smooth curves. Start stays on the left.
+The optional launcher combines pinned shortcuts with a searchable app list.
+Volume changes do not open a Notch Dock popup.
 */
 // ==/WindhawkModReadme==
 
@@ -76,6 +79,8 @@ window preview tabs, and an integrated multi-threaded Start menu launcher.
   - always: Always visible
 - dockIconPx: 32
   $name: Icon size (px at 100% scale)
+- activityHUD: true
+  $name: Show system activity in the top notch
 - hideNativeTaskbar: true
   $name: Hide the system taskbar
 - topIsland: true
@@ -100,6 +105,11 @@ window preview tabs, and an integrated multi-threaded Start menu launcher.
 #include <propsys.h>
 #include <mmdeviceapi.h>
 #include <endpointvolume.h>
+#include <bluetoothapis.h>
+#include <setupapi.h>
+#include <devpkey.h>
+#include <bits.h>
+#include <mutex>
 #include <objidl.h>
 #include <algorithm>
 #include <atomic>
@@ -138,6 +148,7 @@ static const PROPERTYKEY kPKEY_AUMID = {{0x9F4C2855, 0x9F79, 0x4B39, {0xA8, 0xD0
 // ======================================================================
 enum { MODE_SMART = 0, MODE_AUTOHIDE = 1, MODE_ALWAYS = 2 };
 static int g_mode = MODE_SMART;
+static bool g_hudEnabled = true;
 static int g_iconSize = 32;
 static bool g_hideNative = true;
 static bool g_topIsland = true;
@@ -149,11 +160,12 @@ static void LoadSettings() {
     PCWSTR m = Wh_GetStringSetting(L"dockMode");
     g_mode = (m && !wcscmp(m, L"autohide")) ? MODE_AUTOHIDE : (m && !wcscmp(m, L"always")) ? MODE_ALWAYS : MODE_SMART;
     Wh_FreeStringSetting(m);
+    g_hudEnabled = Wh_GetIntSetting(L"activityHUD") != 0;
     g_iconSize = Wh_GetIntSetting(L"dockIconPx");
     if (g_iconSize < 14 || g_iconSize > 64) g_iconSize = 32;
     g_hideNative = Wh_GetIntSetting(L"hideNativeTaskbar") != 0;
     g_topIsland = Wh_GetIntSetting(L"topIsland") != 0;
-    g_topClock = false;  // the top notch is always hidden until hovered
+    g_topClock = false;  // idle clock is hover-only
     g_replaceStartSetting = Wh_GetIntSetting(L"dockStartMenu") != 0;
     g_skipFullscreen = Wh_GetIntSetting(L"skipFullscreen") != 0;
 }
@@ -473,7 +485,9 @@ static void Text(Gdiplus::Graphics& g, const std::wstring& s, Gdiplus::FontFamil
                  Gdiplus::Color c, Gdiplus::StringAlignment ha = Gdiplus::StringAlignmentNear,
                  Gdiplus::StringAlignment va = Gdiplus::StringAlignmentCenter) {
     using namespace Gdiplus;
-    Font f(ff, px, FontStyleRegular, UnitPixel);
+    Font f(ff, roundf(px), FontStyleRegular, UnitPixel);
+    r.X = roundf(r.X);
+    r.Y = roundf(r.Y);
     StringFormat sf;
     sf.SetAlignment(ha);
     sf.SetLineAlignment(va);
@@ -535,7 +549,10 @@ static Gdiplus::Bitmap* Resample(Gdiplus::Bitmap* src, int n) {
         g.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBicubic);
         g.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHalf);
         g.SetCompositingMode(Gdiplus::CompositingModeSourceCopy);
-        g.DrawImage(src, Gdiplus::RectF(0, 0, (float)n, (float)n));
+        Gdiplus::ImageAttributes edges;
+        edges.SetWrapMode(Gdiplus::WrapModeTileFlipXY);
+        g.DrawImage(src, Gdiplus::Rect(0, 0, n, n), 0, 0, src->GetWidth(), src->GetHeight(),
+                    Gdiplus::UnitPixel, &edges);
     }
     return out;
 }
@@ -714,7 +731,7 @@ struct App {
     bool iconTried = false;
     bool attention = false;
     ULONGLONG launchUntil = 0;
-    Spring pos, appear, hover, press, active;
+    Spring pos, appear, press, active;
 };
 
 static std::vector<App*> g_apps;
@@ -1015,7 +1032,7 @@ static void RebuildApps(bool snap = false) {
 // ======================================================================
 // dock geometry (logical px; multiplied by the DPI scale when drawn)
 // ======================================================================
-static const float GAP = 8, PADX = 9, DIV_W = 1;
+static const float GAP = 8, PADX = 9;
 static float SlabH() { return g_iconSize + 15.0f; }
 static float DockR() { return SlabH() * 0.46f; }    // convex top corners
 static float DockF() { return SlabH() * 0.54f; }    // shoulders into the edge
@@ -1042,13 +1059,14 @@ static float g_dragSx = 0;        // press position, dock window pixels
 static void LayoutDock(bool snap) {
     float icon = (float)g_iconSize;
     int n = AliveCount();
-    float contentW = PADX * 2 + icon + (n ? GAP * 2 + DIV_W + n * icon + (n - 1) * GAP : 0);
+    // Start owns slot zero. App reordering operates only on the following slots.
+    float contentW = PADX * 2 + icon + n * (icon + GAP);
     g_slabW.t = contentW;
-    g_slabW.eps = 0.02f;
+    g_slabW.eps = .0002f;
     if (snap) g_slabW.Snap(contentW);
-    float x = -contentW / 2 + PADX + icon + GAP * 2 + DIV_W;
+    float x = -contentW / 2 + PADX + icon + GAP;
     for (App* a : g_apps) {
-        a->pos.eps = 0.02f;
+        a->pos.eps = .0002f;
         if (!a->alive) {
             a->appear.t = 0;
             continue;
@@ -1074,7 +1092,7 @@ static float StartX() { return -g_slabW.x / 2 + PADX + g_iconSize / 2.0f; }
 // ---- drag to reorder: icons swap places while the pressed one follows the cursor ----
 static float SlotX(int i) {
     float icon = (float)g_iconSize;
-    return -g_slabW.t / 2 + PADX + icon + GAP * 2 + DIV_W + icon / 2 + i * (icon + GAP);
+    return -g_slabW.t / 2 + PADX + icon + GAP + icon / 2 + i * (icon + GAP);
 }
 
 // the pin list follows the on-screen order of the pinned apps
@@ -1698,6 +1716,7 @@ static void StopMedia() {
     g_mv.art = nullptr;
 }
 
+static Gdiplus::Bitmap* g_previousArt=nullptr;
 static bool PullMedia() {
     if (!InterlockedExchange(&g_mediaDirty, 0)) return false;
     EnterCriticalSection(&g_mediaCs);
@@ -1706,7 +1725,8 @@ static bool PullMedia() {
     g_mv.title = g_mShared.title;
     g_mv.artist = g_mShared.artist;
     if (g_mArtFresh) {
-        delete g_mv.art;
+        delete g_previousArt;
+        g_previousArt=g_mv.art;
         g_mv.art = g_mShared.art;
         g_mShared.art = nullptr;
         g_mArtFresh = false;
@@ -1764,6 +1784,7 @@ static HHOOK g_trayHook = nullptr;
 static std::atomic<HWND> g_trayWnd{nullptr};
 static ULONGLONG g_lastTrayQuery = 0;  // dock thread; coalesce user-initiated refreshes
 
+static std::wstring g_balloonTitle, g_balloonBody;
 static void TrayOnMessage(const TrayMsg32* m, DWORD bytes) {
     NID32 n = {};
     DWORD take = min((DWORD)sizeof(NID32), bytes - 8);
@@ -1781,6 +1802,10 @@ static void TrayOnMessage(const TrayMsg32* m, DWORD bytes) {
         }
     }
     if (m->msg == kNIM_ADD || m->msg == kNIM_MODIFY) {
+        if ((n.uFlags & 16) && n.szInfo[0]) {
+            g_balloonTitle.assign(n.szInfoTitle,wcsnlen(n.szInfoTitle,64));
+            g_balloonBody.assign(n.szInfo,wcsnlen(n.szInfo,256));
+        }
         if (idx < 0) {
             g_tray.push_back(TrayIcon());
             idx = (int)g_tray.size() - 1;
@@ -2112,13 +2137,120 @@ static void TrayClickAt(int i, bool right) {
 // ======================================================================
 // top notch: 0 hidden, 1 time pill, 2 open panel (+ tray strip on the right)
 // ======================================================================
-static const float PW = 336, PH = 236, PILL_W = 92, PILL_H = 28, TMARGIN = 30;
+// Hardware and transfer queries stay off the composition thread.
+struct ActivityState {
+    std::wstring headset;
+    int battery=-1;
+    float progress=-1;
+    bool valid=false;
+};
+static ActivityState g_activity, g_observed;
+static std::mutex g_activityLock;
+static std::atomic<bool> g_monitor{false};
+static HANDLE g_stopEvent = nullptr;
+
+static int HeadsetBattery(ULONGLONG address) {
+    constexpr DEVPROPKEY key={{0x104ea319,0x6ee2,0x4701,{0xbd,0x47,0x8d,0xdb,0xf4,0x25,0xbb,0xe5}},2};
+    HDEVINFO devices=SetupDiGetClassDevsW(nullptr,L"BTHENUM",nullptr,DIGCF_ALLCLASSES|DIGCF_PRESENT);
+    if (devices==INVALID_HANDLE_VALUE) return -1;
+    WCHAR mac[20]={};
+    swprintf(mac,20,L"%012llX",address);
+    SP_DEVINFO_DATA info={sizeof(info)};
+    int result=-1;
+    for (DWORD i=0; SetupDiEnumDeviceInfo(devices,i,&info); ++i) {
+        WCHAR id[512]={};
+        if (!SetupDiGetDeviceInstanceIdW(devices,&info,id,512,nullptr) || !StrStrIW(id,mac)) continue;
+        DEVPROPTYPE type=0;
+        BYTE pct=0;
+        if (SetupDiGetDevicePropertyW(devices,&info,&key,&type,&pct,1,nullptr,0) && type==DEVPROP_TYPE_BYTE && pct<=100) {
+            result=pct; break;
+        }
+    }
+    SetupDiDestroyDeviceInfoList(devices);
+    return result;
+}
+
+static float BitsProgress(IBackgroundCopyManager* manager) {
+    IEnumBackgroundCopyJobs* jobs=nullptr;
+    if (!manager || FAILED(manager->EnumJobs(0,&jobs))) return -1;
+    IBackgroundCopyJob* job=nullptr;
+    float value=-1;
+    while (jobs->Next(1,&job,nullptr)==S_OK) {
+        BG_JOB_STATE state; BG_JOB_TYPE type; BG_JOB_PROGRESS progress{};
+        if (SUCCEEDED(job->GetState(&state)) && state==BG_JOB_STATE_TRANSFERRING &&
+            SUCCEEDED(job->GetType(&type)) && type==BG_JOB_TYPE_DOWNLOAD &&
+            SUCCEEDED(job->GetProgress(&progress)) && progress.BytesTotal && progress.BytesTotal!=BG_SIZE_UNKNOWN)
+            value=Clamp01((float)((double)progress.BytesTransferred/progress.BytesTotal));
+        job->Release();
+        if (value>=0) break;
+    }
+    jobs->Release();
+    return value;
+}
+
+static DWORD WINAPI ActivityThread(void*) {
+    HRESULT init=CoInitializeEx(nullptr,COINIT_MULTITHREADED);
+    IBackgroundCopyManager* manager=nullptr;
+    ActivityState state;
+    ULONGLONG nextBattery=0, nextManager=0;
+    while (WaitForSingleObject(g_stopEvent,0)==WAIT_TIMEOUT) {
+        if (g_monitor.load()) {
+            auto now=GetTickCount64();
+            if (!manager && now>=nextManager && SUCCEEDED(init)) {
+                CoCreateInstance(__uuidof(BackgroundCopyManager),nullptr,CLSCTX_LOCAL_SERVER,
+                    __uuidof(IBackgroundCopyManager),(void**)&manager);
+                nextManager=now+60000;
+            }
+            state.progress=BitsProgress(manager);
+            BLUETOOTH_DEVICE_SEARCH_PARAMS params={sizeof(params)};
+            params.fReturnConnected=TRUE;
+            BLUETOOTH_DEVICE_INFO dev={sizeof(dev)};
+            auto find=BluetoothFindFirstDevice(&params,&dev);
+            std::wstring name;
+            if (find) {
+                do {
+                    if (dev.fConnected && ((dev.ulClassofDevice>>8)&31)==4) {
+                        name=dev.szName;
+                        if (name!=state.headset || now>=nextBattery) {
+                            state.battery=HeadsetBattery(dev.Address.ullLong);
+                            nextBattery=now+15000;
+                        }
+                        break;
+                    }
+                } while (BluetoothFindNextDevice(find,&dev));
+                BluetoothFindDeviceClose(find);
+            }
+            state.headset=name; state.valid=true;
+            std::lock_guard<std::mutex> guard(g_activityLock);
+            g_observed=state;
+        }
+        if (WaitForSingleObject(g_stopEvent,state.progress>=0?750:2500)!=WAIT_TIMEOUT) break;
+    }
+    if (manager) manager->Release();
+    if (SUCCEEDED(init)) CoUninitialize();
+    return 0;
+}
+
+static int g_topState=0;
+enum class Hud { Power, Bluetooth, Notice };
+static Hud g_kind=Hud::Notice;
+static ULONGLONG g_until=0,g_scrollSince=0;
+static std::wstring g_heading,g_detail;
+static Spring g_card,g_track;
+static std::wstring g_oldTitle;
+static void ShowCard(Hud kind,std::wstring title,std::wstring detail,int ms) {
+    if (!g_hudEnabled || !g_topIsland || g_fullscreen || g_nativeTemp || g_topState==2) return;
+    g_kind=kind; g_heading=title; g_detail=detail;
+    g_until=GetTickCount64()+ms; g_topDirty=true;
+}
+
+static const float PW = 374, PH = 236, PILL_W = 92, PILL_H = 28, TMARGIN = 30;
 static const float TRAY_CELL = 34, TRAY_LPAD = 12, TRAY_RPAD = 14, TRAY_TOP = 18;
 static const int TRAY_ROWS = 6;
 static const float TRAY_MAXW = TRAY_LPAD + TRAY_RPAD + TRAY_CELL * 5;
 static Spring g_tw, g_th, g_trayX;
 static bool g_trayOpen = false;
-static int g_topState = 0;
+
 static ULONGLONG g_topDwell = 0, g_topLeave = 0;
 enum { Z_WIFI = 0, Z_BT, Z_NOTIF, Z_GEAR, Z_TRAY, Z_PREV, Z_PLAY, Z_NEXT, Z_MUTE, Z_SLIDER, Z_TRAYPAGE, Z_COUNT };
 static float g_hz[Z_COUNT] = {}, g_pz[Z_COUNT] = {};
@@ -2134,20 +2266,24 @@ static int TrayCols() { return max(1, (min(TRAY_MAX, (int)g_tv.size()) + TRAY_RO
 static float TrayW() { return TRAY_LPAD + TRAY_RPAD + TrayCols() * TRAY_CELL; }
 
 static void SetTopTargets() {
-    int st = TopActive() ? max(g_topState, g_topClock ? 1 : 0) : 0;
-    g_tw.t = st == 2 ? PW : PILL_W;
-    g_th.t = st == 2 ? PH : st == 1 ? PILL_H : 0;
+    bool music=g_topState==1 && g_mv.playing;
+    bool card=g_hudEnabled && g_until>GetTickCount64() && g_topState<2 && TopActive();
+    bool downloading=g_hudEnabled && g_activity.progress>=0;
+    int st=TopActive()?max(g_topState,(g_topClock||card||downloading)?1:0):0;
+    g_card.t=card?1:0;
+    g_tw.t=st==2?PW:card?310:music?116:PILL_W;
+    g_th.t=st==2?PH:card?60:st==1?PILL_H:0;
     g_trayX.t = st == 2 && g_trayOpen ? TrayW() : 0;
-    g_tw.eps = g_th.eps = g_trayX.eps = 0.02f;
+    g_tw.eps = g_th.eps = g_trayX.eps = .00025f;
 }
 
-static float Openness() { return Clamp01((g_th.x - PILL_H) / (PH - PILL_H)); }
+static float Openness() { return Clamp01((g_th.x - PILL_H-32*g_card.x) / (PH - PILL_H)); }
 static float TopF() { return Lerp(11, 16, Openness()); }
 static float TopR() { return Lerp(13, 26, Openness()); }
 
 static void OpenPanel() {
     if (!TopActive()) return;
-    g_topState = 2;
+    g_until=0; g_topState = 2;
     g_topLeave = 0;
     ReadVolume(true);
     g_volDisp.Snap(g_vol);
@@ -2180,18 +2316,18 @@ static TopLayout GetTopLayout() {
     float s = L.s = Scale();
     L.left = g_top.w / 2.0f - PW * s / 2;
     L.trayLeft = L.left + PW * s;
-    const float pad = 18;
-    float tw = (PW - pad * 2 - 16) / 3;
-    auto R = [&](float x, float y, float w, float h) { return Gdiplus::RectF(L.left + x * s, y * s, w * s, h * s); };
-    for (int i = 0; i < 3; i++) L.tile[i] = R(pad + i * (tw + 8), 78, tw, 40);
-    L.tray = R(PW - pad - 30, 17, 30, 30);
-    L.gear = R(PW - pad - 30 - 38, 17, 30, 30);
-    L.cover = R(pad, 132, 44, 44);
-    L.next = R(PW - pad - 31, 139, 30, 30);
-    L.play = R(PW - pad - 31 - 36, 139, 30, 30);
-    L.prev = R(PW - pad - 31 - 72, 139, 30, 30);
-    L.mute = R(pad - 6, 190, 30, 30);
-    L.slider = R(pad + 34, 190, PW - pad * 2 - 34 - 40, 30);
+    auto R = [&](float x, float y, float w, float h) {
+        return Gdiplus::RectF(L.left+x*s,y*s,w*s,h*s);
+    };
+    for (int i=0;i<3;i++) L.tile[i]=R(17+i*68,177,68,46);
+    L.gear=R(221,177,68,46);
+    L.tray=R(289,177,68,46);
+    L.cover=R(22,67,52,52);
+    L.prev=R(240,71,36,44);
+    L.play=R(276,71,40,44);
+    L.next=R(316,71,36,44);
+    L.mute=R(14,132,34,32);
+    L.slider=R(56,132,254,32);
     return L;
 }
 
@@ -2205,7 +2341,7 @@ static Gdiplus::RectF TrayCell(const TopLayout& L, int i) {
 static float TrayProgress() { return Clamp01(g_trayX.x / fmaxf(1.0f, TrayW())); }
 
 static int HitTop(int x, int y) {
-    if (Openness() < 0.85f) return -1;
+    if (g_topState != 2 || Openness() < 0.85f) return -1;
     TopLayout L = GetTopLayout();
     Gdiplus::PointF p((float)x, (float)y);
     for (int i = 0; i < 3; i++)
@@ -2262,9 +2398,9 @@ static Gdiplus::Color Fade(Gdiplus::Color c, float k) { return Gdiplus::Color(A8
 
 static void IconWifi(Gdiplus::Graphics& g, float cx, float cy, float u, Gdiplus::Color c, int bars, bool off) {
     for (int i = 0; i < 3; i++) {
-        float r = 2.6f + i * 2.7f;
+        float r = 3.f + i * 3.f;
         Gdiplus::GraphicsPath p;
-        p.AddArc(-r, 4.5f - r, r * 2, r * 2, 225, 90);
+        p.AddArc(-r, 4.5f - r, r * 2, r * 2, 222, 96);
         StrokeIn(g, p, cx, cy, u, i < bars && !off ? c : Fade(c, 0.3f));
     }
     Gdiplus::GraphicsPath d;
@@ -2298,27 +2434,23 @@ static void IconBluetooth(Gdiplus::Graphics& g, float cx, float cy, float u, Gdi
 
 static void IconBell(Gdiplus::Graphics& g, float cx, float cy, float u, Gdiplus::Color c) {
     Gdiplus::GraphicsPath p;
-    p.AddLine(-5.8f, 3.6f, -4.5f, 2.0f);
-    p.AddLine(-4.5f, 2.0f, -4.5f, -1.4f);
-    p.AddArc(-4.5f, -5.9f, 9.0f, 9.0f, 180, 180);
-    p.AddLine(4.5f, -1.4f, 4.5f, 2.0f);
-    p.AddLine(4.5f, 2.0f, 5.8f, 3.6f);
-    p.CloseFigure();
+    p.AddBezier(-6.f,3.f,-3.6f,.5f,-6.f,-6.f,0.f,-6.f);
+    p.AddBezier(0.f,-6.f,6.f,-6.f,3.6f,.5f,6.f,3.f);
+    p.AddBezier(6.f,3.f,4.f,4.f,-4.f,4.f,-6.f,3.f);
     p.StartFigure();
-    p.AddArc(-1.9f, 3.9f, 3.8f, 3.8f, 0, 180);
+    p.AddBezier(-1.6f,6.f,-.8f,7.f,.8f,7.f,1.6f,6.f);
     StrokeIn(g, p, cx, cy, u, c);
 }
 
 static void IconSliders(Gdiplus::Graphics& g, float cx, float cy, float u, Gdiplus::Color c) {
-    const float ys[3] = {-4.2f, 0.0f, 4.2f}, ks[3] = {2.6f, -2.4f, 1.0f};
-    Gdiplus::GraphicsPath lines, knobs;
-    for (int i = 0; i < 3; i++) {
-        lines.StartFigure();
-        lines.AddLine(-6.0f, ys[i], 6.0f, ys[i]);
-        knobs.AddEllipse(ks[i] - 1.7f, ys[i] - 1.7f, 3.4f, 3.4f);
+    Gdiplus::GraphicsPath p;
+    for (int i=0;i<2;++i) {
+        float y=i?3.5f:-3.5f, x=i?-2.6f:2.6f;
+        p.StartFigure(); p.AddLine(-7.f,y,x-2,y);
+        p.StartFigure(); p.AddLine(x+2,y,7.f,y);
+        p.AddEllipse(x-2,y-2,4.f,4.f);
     }
-    StrokeIn(g, lines, cx, cy, u, Fade(c, 0.55f));
-    FillIn(g, knobs, cx, cy, u, c);
+    StrokeIn(g,p,cx,cy,u,c);
 }
 
 static void IconSpeaker(Gdiplus::Graphics& g, float cx, float cy, float u, Gdiplus::Color c, float level, bool mute) {
@@ -2374,12 +2506,14 @@ static bool g_lastCaret = false;
 static std::wstring g_query;
 static bool g_lnOpen = false;
 static Spring g_ln;
+static Spring g_scroll;
 static float g_lnScroll = 0, g_lnScrollT = 0;
 static int g_lnHover = -1, g_lnPress = -1, g_lnSel = -1;
 static int g_lnBtnHover = 0, g_lnBtnPress = 0;  // 0 = none, 1 = restart, 2 = shutdown, 3 = clear search
 static float g_lnBtnHz[2] = {};
 static bool g_lnScrollDrag = false, g_lnScrollHover = false;
-static const float LW = 520, LH = 500, LPAD = 25, LCELL_W = 94, LCELL_H = 94, LGRID_TOP = 66, LICON = 34, LHDR = 30, LSEC_GAP = 12;
+static const float LW = 464, LH = 498, LPAD = 22, LCELL_W = 84, LCELL_H = 86;
+static const float LGRID_TOP = 68, LICON = 32, LHDR = 32, LSEC_GAP = 6, LROW = 44;
 static const int LCOLS = 5;
 
 // apps pinned to the Start menu (ids from shell:AppsFolder), kept in the mod's own storage
@@ -2648,6 +2782,8 @@ static bool LIsPinned(const std::wstring& id) {
     return false;
 }
 
+static float LCellY(int i);
+static int LCellCol(int i);
 static void FilterLauncher() {
     g_lview.clear();
     g_lnPin = 0;
@@ -2666,6 +2802,7 @@ static void FilterLauncher() {
         for (LApp* a : g_lapps)
             if (a->lname.find(q) != std::wstring::npos) g_lview.push_back(a);
     }
+    if (!g_query.empty()) { g_scroll.Snap(0); g_lnScroll=0; }
     g_lnScrollT = 0;
     g_lnHover = g_lnPress = -1;
     g_lnSel = (!g_query.empty() && !g_lview.empty()) ? 0 : -1;
@@ -2690,7 +2827,8 @@ static void OpenLauncher() {
     LoadLPins();
     g_query.clear();
     FilterLauncher();
-    g_lnScroll = g_lnScrollT = 0;
+
+    g_scroll.Snap(0); g_lnScroll = g_lnScrollT = 0;
     g_lnOpen = true;
     g_lnOpenedAt = GetTickCount64();
     g_ln.eps = 0.001f;
@@ -2735,7 +2873,7 @@ static LLayout GetLLayout() {
     float s = L.s = Scale();
     L.left = g_dock.w / 2.0f - LW * s / 2;
     L.top = g_dock.h - (SlabH() + LH) * s;
-    float barY = L.top + 18 * s, barH = 34 * s, btnSz = 34 * s, btnGap = 6 * s;
+    float barY = L.top + 17 * s, barH = 38 * s, btnSz = 38 * s, btnGap = 6 * s;
     float rightEdge = L.left + (LW - LPAD) * s;
     L.btnPower = Gdiplus::RectF(rightEdge - btnSz, barY, btnSz, btnSz);
     L.btnRestart = Gdiplus::RectF(L.btnPower.X - btnGap - btnSz, barY, btnSz, btnSz);
@@ -2764,17 +2902,15 @@ static float LPinH() {
 
 // top of cell i inside the scrolling content, logical px
 static float LCellY(int i) {
-    if (!g_query.empty()) return (i / LCOLS) * LCELL_H;
     if (i < g_lnPin) return LHDR + (i / LCOLS) * LCELL_H;
-    return LPinH() + LHDR + ((i - g_lnPin) / LCOLS) * LCELL_H;
+    return LPinH() + LHDR + (i - g_lnPin) * LROW;
 }
 
-static int LCellCol(int i) { return (g_query.empty() && i >= g_lnPin) ? (i - g_lnPin) % LCOLS : i % LCOLS; }
+static int LCellCol(int i) { return i < g_lnPin ? i % LCOLS : 0; }
+static float LCellHeight(int i) { return i < g_lnPin ? LCELL_H : LROW; }
 
 static float LContentH() {
-    int n = (int)g_lview.size();
-    if (!g_query.empty()) return ((n + LCOLS - 1) / LCOLS) * LCELL_H;
-    return LPinH() + LHDR + (((n - g_lnPin) + LCOLS - 1) / LCOLS) * LCELL_H;
+    return LPinH() + LHDR + ((int)g_lview.size() - g_lnPin) * LROW + 10;
 }
 
 static float LMaxScroll(const LLayout& L) {
@@ -2804,6 +2940,7 @@ static void OnLauncherScanDone(std::vector<LApp*>* fresh) {
         delete a->icon;
         delete a;
     }
+    g_lview.clear();  // the old list is gone even if the launcher is still closing
     g_lapps = std::move(*fresh);
     delete fresh;
     g_lappsAt = GetTickCount64();
@@ -2820,7 +2957,7 @@ static void OnLauncherScanDone(std::vector<LApp*>* fresh) {
 static Gdiplus::RectF LCell(const LLayout& L, int i) {
     float s = L.s;
     return Gdiplus::RectF(L.left + (LPAD + LCellCol(i) * LCELL_W) * s, L.gridTop + (LCellY(i) - g_lnScroll) * s,
-                          (LCELL_W - 4) * s, (LCELL_H - 4) * s);
+                          (i < g_lnPin ? LCELL_W : LW - 2 * LPAD) * s, (LCellHeight(i) - 2) * s);
 }
 
 static int HitLauncher(int x, int y) {
@@ -2834,7 +2971,7 @@ static int HitLauncher(int x, int y) {
 
 static void ScrollLauncher(int wheel) {
     LLayout L = GetLLayout();
-    g_lnScrollT = fminf(fmaxf(g_lnScrollT - wheel / 120.0f * LCELL_H, 0.0f), LMaxScroll(L));
+    g_lnScrollT = fminf(fmaxf(g_lnScrollT - wheel / 120.0f * (LROW * 3), 0.0f), LMaxScroll(L));
 }
 
 static void ScrollFromY(int y) {
@@ -2851,7 +2988,7 @@ static void EnsureSelVisible() {
     LLayout L = GetLLayout();
     float viewH = (L.gridBottom - L.gridTop) / L.s;
     float top = LCellY(g_lnSel) - 10;
-    float bot = LCellY(g_lnSel) + LCELL_H + 14;
+    float bot = LCellY(g_lnSel) + LCellHeight(g_lnSel) + 14;
     if (top < g_lnScrollT) g_lnScrollT = fmaxf(0.0f, top);
     else if (bot > g_lnScrollT + viewH) g_lnScrollT = fminf(LMaxScroll(L), bot - viewH);
 }
@@ -2874,27 +3011,20 @@ static void MoveLauncherSel(WPARAM vk, bool shift) {
         cur = 0;
     } else if (vk == VK_END) {
         cur = n - 1;
-    } else if (vk == VK_PRIOR) {
-        cur = max(0, cur - LCOLS * 4);
-    } else if (vk == VK_NEXT) {
-        cur = min(n - 1, cur + LCOLS * 4);
-    } else if (vk == VK_DOWN || vk == VK_UP) {
-        int dir = (vk == VK_DOWN) ? 1 : -1;
-        int col = LCellCol(cur);
-        bool inPin = g_query.empty() && cur < g_lnPin;
-        int secStart = inPin ? 0 : (g_query.empty() ? g_lnPin : 0);
-        int secEnd = inPin ? g_lnPin : n;
-        int next = cur + dir * LCOLS;
-        if (next >= secStart && next < secEnd) {
-            cur = next;
-        } else if (dir > 0 && inPin && g_lnPin < n) {
-            cur = min(n - 1, g_lnPin + col);
-        } else if (dir < 0 && !inPin && g_query.empty() && g_lnPin > 0) {
-            int lastRowStart = ((g_lnPin - 1) / LCOLS) * LCOLS;
-            cur = min(g_lnPin - 1, lastRowStart + col);
-        } else {
-            cur = dir > 0 ? secEnd - 1 : secStart;
-        }
+    } else if (vk == VK_PRIOR || vk == VK_NEXT) {
+        auto layout = GetLLayout();
+        float page = (layout.gridBottom - layout.gridTop) / layout.s - LROW;
+        float dest = LCellY(cur) + (vk == VK_PRIOR ? -page : page);
+        if (vk == VK_PRIOR) while (cur > 0 && LCellY(cur) > dest) --cur;
+        else while (cur + 1 < n && LCellY(cur) < dest) ++cur;
+    } else if (vk == VK_DOWN) {
+        if (cur >= g_lnPin) cur = min(cur + 1, n - 1);
+        else if (cur + LCOLS < g_lnPin) cur += LCOLS;
+        else if ((cur / LCOLS + 1) * LCOLS < g_lnPin) cur = g_lnPin - 1;
+        else cur = min(g_lnPin, n - 1);
+    } else if (vk == VK_UP) {
+        if (cur >= g_lnPin) cur = max(0, cur - 1);
+        else if (cur >= LCOLS) cur -= LCOLS;
     }
     g_lnSel = cur;
     EnsureSelVisible();
@@ -2920,18 +3050,17 @@ static void PasteIntoSearch() {
 
 static void RenderLauncher(Gdiplus::Graphics& g, float open) {
     using namespace Gdiplus;
-    float a = Clamp01((open - 0.5f) / 0.5f);
+    float a = Clamp01((open - .30f) / .70f);
     a = a * a * (3 - 2 * a);
     if (a < 0.01f) return;
     LLayout L = GetLLayout();
     float s = L.s;
     Matrix m;
-    m.Translate(0, (1 - a) * 8 * s);
+    m.Translate(0, roundf((1 - a) * 4 * s));
     g.SetTransform(&m);
     Color white(255, 255, 255, 255);
 
-    // search line (clean original style)
-    FillRound(g, Color(A8(0.075f * a), 255, 255, 255), L.search, 11 * s);
+    FillRound(g, Color(A8(a), 23, 23, 25), L.search, 12 * s);
     {
         float mx = L.search.X + 17 * s, my = L.search.Y + L.search.Height / 2;
         GraphicsPath p;
@@ -2991,59 +3120,50 @@ static void RenderLauncher(Gdiplus::Graphics& g, float open) {
         }
     }
 
-    // grid
+    // A compact favorites grid followed by the full-width catalog.
     float viewH = L.gridBottom - L.gridTop;
     g.SetClip(RectF(L.left, L.gridTop, LW * s, viewH), CombineModeIntersect);
-    if (g_query.empty()) {
-        // subtle section headers + divider between Pinned and All
-        float lx = L.left + (LPAD + 4) * s;
-        float rw = (LW - LPAD * 2 - 8) * s;
-        if (g_lnPin > 0) {
-            RectF hp(lx, L.gridTop + (2 - g_lnScroll) * s, 160 * s, (LHDR - 4) * s);
-            Text(g, L"Pinned", g_ffSemi, 13.0f * s, hp, Fade(white, 0.83f * a));
-            float sepY = L.gridTop + (LPinH() - LSEC_GAP * 0.55f - g_lnScroll) * s;
-            SolidBrush sb(Color(A8(0.08f * a), 255, 255, 255));
-            g.FillRectangle(&sb, RectF(lx, roundf(sepY), rw, 1.0f * s));
-        }
-        RectF ha(lx, L.gridTop + (LPinH() + 2 - g_lnScroll) * s, 160 * s, (LHDR - 4) * s);
-        Text(g, L"All apps", g_ffSemi, 13.0f * s, ha, Fade(white, 0.83f * a));
-    }
-    int n = g_lIconPx > 0 ? g_lIconPx : (int)lroundf(LICON * s);
-    g.SetInterpolationMode(InterpolationModeBilinear);
-    Font labelFont(g_ffText, 12.5f * s, FontStyleRegular, UnitPixel);
-    StringFormat labelFormat;
-    labelFormat.SetAlignment(StringAlignmentCenter);
-    labelFormat.SetLineAlignment(StringAlignmentNear);
-    labelFormat.SetFormatFlags(StringFormatFlagsLineLimit);
-    labelFormat.SetTrimming(StringTrimmingEllipsisCharacter);
-    for (int i = 0; i < (int)g_lview.size(); i++) {
+    auto header = [&](float offset, PCWSTR title) {
+        RectF line(L.left + (LPAD + 8) * s, L.gridTop + (offset - g_lnScroll) * s,
+                   (LW - LPAD * 2 - 16) * s, LHDR * s);
+        Text(g, title, g_ffSemi, 12 * s, line, Fade(white, .60f * a));
+    };
+    if (g_lnPin) header(0, L"Pinned");
+    header(LPinH(), g_query.empty() ? L"All apps" : L"Search results");
+    Font labelFont(g_ffText, roundf(12 * s), FontStyleRegular, UnitPixel);
+    StringFormat format;
+    format.SetAlignment(StringAlignmentCenter);
+    format.SetFormatFlags(StringFormatFlagsLineLimit);
+    format.SetTrimming(StringTrimmingEllipsisCharacter);
+    for (int i = 0; i < (int)g_lview.size(); ++i) {
         RectF c = LCell(L, i);
-        if (c.GetBottom() < L.gridTop - 4 * s || c.Y > L.gridBottom + 4 * s) continue;
-        LApp* ap = g_lview[i];
-        bool hov = (i == g_lnHover), sel = (i == g_lnSel);
-        if (hov || sel) {
-            float bgAl = (g_lnPress == i ? 0.13f : (sel ? 0.095f : 0.075f)) * a;
-            FillRound(g, Color(A8(bgAl), 255, 255, 255), c, 13 * s);
-            GraphicsPath hp;
-            RoundPath(hp, RectF(c.X + 0.5f, c.Y + 0.5f, c.Width - 1.0f, c.Height - 1.0f), 13 * s);
-            Pen hpen(Color(A8((sel ? 0.24f : 0.075f) * a), 255, 255, 255), (sel ? 1.25f : 1.0f) * s);
-            g.DrawPath(&hpen, &hp);
+        if (c.GetBottom() < L.gridTop) continue;
+        if (c.Y > L.gridBottom) break;
+        LApp* item = g_lview[i];
+        bool pin = i < g_lnPin, selected = g_lnSel == i;
+        if (selected || g_lnHover == i) {
+            BYTE level = g_lnPress == i ? 49 : selected ? 36 : 24;
+            FillRound(g, Color(A8(a),level,level,level+2),c,11*s);
         }
-        bool ready = InterlockedCompareExchange(&ap->ready, 0, 0) != 0;
-        RectF ir(roundf(c.X + (c.Width - n) / 2), roundf(c.Y + 10 * s), (float)n, (float)n);
-        if (ready && ap->icon) {
-            DrawBitmapAlpha(g, ap->icon, ir, a);
+        float n = roundf((pin ? LICON : 24) * s);
+        RectF icon(roundf(c.X + (pin ? (c.Width-n)/2 : 10*s)),
+                   roundf(c.Y + (pin ? 7*s : (c.Height-n)/2)), n,n);
+        bool ready = InterlockedCompareExchange(&item->ready,0,0) != 0;
+        if (ready && item->icon) DrawBitmapAlpha(g,item->icon,icon,a);
+        else {
+            FillRound(g,Color(A8(a),30,30,33),icon,n*.25f);
+            if (!item->name.empty()) Text(g,item->name.substr(0,1),g_ffSemi,n*.48f,icon,
+                                         Fade(white,.8f*a),StringAlignmentCenter);
+        }
+        if (pin) {
+            RectF label(roundf(c.X+2*s),roundf(c.Y+44*s),c.Width-4*s,38*s);
+            SolidBrush brush(Fade(white,.92f*a));
+            g.DrawString(item->name.c_str(),-1,&labelFont,label,&format,&brush);
         } else {
-            FillRound(g, Color(A8(a), 34, 34, 38), ir, n * 0.28f);
-            if (ready && !ap->name.empty()) {
-                Text(g, ap->name.substr(0, 1), g_ffSemi, n * 0.42f, ir, Fade(white, 0.80f * a), StringAlignmentCenter);
-            }
+            RectF label(c.X+48*s,c.Y,c.Width-60*s,c.Height);
+            Text(g,item->name,g_ffText,14*s,label,Fade(white,.94f*a));
         }
-        RectF label(roundf(c.X + 2 * s), roundf(c.Y + 48 * s), c.Width - 4 * s, 38 * s);
-        SolidBrush labelBrush(Fade(white, ((hov || sel) ? 1.0f : 0.90f) * a));
-        g.DrawString(ap->name.c_str(), -1, &labelFont, label, &labelFormat, &labelBrush);
     }
-    g.SetInterpolationMode(InterpolationModeHighQualityBicubic);
     if (g_lview.empty())
         Text(g, g_lnScanning ? L"Loading apps..." : L"No results", g_ffText, 12.0f * s,
              RectF(L.left, L.gridTop + 34 * s, LW * s, 24 * s), Fade(white, 0.38f * a), StringAlignmentCenter);
@@ -3183,6 +3303,7 @@ static const float PRV_TH = 124, PRV_TITLE = 24, PRV_GAP = 8, PRV_PAD = 10, PRV_
 static const float PRV_H = PRV_PAD + PRV_TITLE + PRV_TH + PRV_PAD;
 static const float PRV_R = 16, PRV_F = 14;  // convex top corners, concave shoulders into the dock
 static const int PRV_MAX = 4;
+static Spring g_content, g_baseX;
 static Spring g_pv, g_pvW, g_pvX;  // open, tab width, tab centre (logical px from the dock centre)
 static bool g_pvOpen = false;
 static App* g_pvApp = nullptr;
@@ -3246,6 +3367,8 @@ static void MeasurePreview() {
 
 static void SetPreviewApp(App* a) {
     DropThumbs();
+    g_content.Snap(0);
+    g_content.t=1;
     g_pvApp = a;
     g_pvWins = PvWinsOf(a);
     g_pvTitles.clear();
@@ -3258,13 +3381,13 @@ static void SetPreviewApp(App* a) {
         if (FAILED(DwmRegisterThumbnail(g_dock.hwnd, h, &th))) th = nullptr;
         g_pvThumbs.push_back(th);
     }
-    g_pvW.eps = g_pvX.eps = 0.02f;
+    g_pvW.eps = g_pvX.eps = g_baseX.eps = .0005f;
     MeasurePreview();
     float half = (PrimaryMon().right - PrimaryMon().left) / Scale() / 2 - g_pvW.t / 2 - PRV_F - 6;
     g_pvX.t = fmaxf(-half, fminf(half, a->pos.t));
     if (g_pv.x < 0.02f) {
         g_pvW.Snap(g_pvW.t);
-        g_pvX.Snap(g_pvX.t);
+        g_pvX.Snap(g_pvX.t); g_baseX.Snap(g_pvX.t);
     }
     g_pvHover = g_pvPress = -1;
     g_dockDirty = true;
@@ -3294,7 +3417,7 @@ struct PvGeo {
 static PvGeo GetPvGeo() {
     float s = Scale(), pv = Clamp01(g_pv.x);
     PvGeo G;
-    G.edge = g_dock.h - SlabH() * Clamp01(g_reveal.x) * s;
+    G.edge = g_dock.h - (SlabH() * Clamp01(g_reveal.x)) * s;
     G.h = PRV_H * pv * s;
     G.w = Lerp(g_iconSize + 16.0f, g_pvW.x, pv) * s;
     G.cx = g_dock.w / 2.0f + g_pvX.x * s;
@@ -3344,7 +3467,7 @@ static int HitPreviewClose(int x, int y) {
 static float PvContentAlpha() {
     float a = Clamp01((g_pv.x - 0.6f) / 0.4f);
     a = a * a * (3 - 2 * a);
-    return a * Clamp01(1 - fabsf(g_pvW.x - g_pvW.t) / 16);
+    return g_content.x * a * Clamp01(1 - fabsf(g_pvW.x - g_pvW.t) / 16);
 }
 
 static RECT PvThumbRect(int i) {
@@ -3425,7 +3548,8 @@ static void PreviewLogic(ULONGLONG now, POINT pt, const RECT& dr) {
     bool runnable = h && h->alive && !h->wins.empty();
     if (runnable && h != g_pvSuppress) {
         if (g_pvOpen) {
-            if (h != g_pvApp) SetPreviewApp(h);
+            if (h != g_pvApp && now-g_hoverSince>=65 && g_content.x < .08f) SetPreviewApp(h);
+            g_content.t = h != g_pvApp && now-g_hoverSince>=65 ? 0 : 1;
             g_pvLeaveAt = 0;
         } else if (now - g_hoverSince >= 450 && !(GetAsyncKeyState(VK_LBUTTON) & 0x8000)) {
             OpenPreview(h);
@@ -3433,6 +3557,7 @@ static void PreviewLogic(ULONGLONG now, POINT pt, const RECT& dr) {
         return;
     }
     if (!g_pvOpen) return;
+    g_content.t=1;
     if (!h && PtInRect(&dr, pt)) {
         g_pvLeaveAt = 0;
         return;
@@ -3458,9 +3583,15 @@ static void SyncPreviewWins() {
 static const Gdiplus::Color kAccent(255, 255, 214, 10);
 
 static void DrawStartGlyph(Gdiplus::Graphics& g, float cx, float cy, float size, float alpha) {
-    float side = size * 0.82f;
-    FillRound(g, Gdiplus::Color(A8(alpha * 0.95f), 255, 255, 255),
-              Gdiplus::RectF(cx - side / 2, cy - side / 2, side, side), side * 0.2f);
+    using namespace Gdiplus;
+    float gap = max(1.f, roundf(size * .11f));
+    float side = roundf((size - gap) * .5f);
+    float x = roundf(cx - side - gap / 2), y = roundf(cy - side - gap / 2);
+    Color ink(A8(alpha * .96f), 255, 255, 255);
+    for (int i = 0; i < 4; ++i) {
+        RectF tile(x + (i % 2) * (side + gap), y + (i / 2) * (side + gap), side, side);
+        FillRound(g, ink, tile, side * (i == 1 ? .5f : .23f));
+    }
 }
 
 static void SetupGraphics(Gdiplus::Graphics& g) {
@@ -3469,7 +3600,7 @@ static void SetupGraphics(Gdiplus::Graphics& g) {
     g.SetPixelOffsetMode(PixelOffsetModeHighQuality);
     g.SetCompositingQuality(CompositingQualityHighQuality);
     g.SetInterpolationMode(InterpolationModeHighQualityBicubic);
-    g.SetTextRenderingHint(TextRenderingHintAntiAlias);
+    g.SetTextRenderingHint(TextRenderingHintAntiAliasGridFit);
     g.Clear(Color(0, 0, 0, 0));
 }
 
@@ -3496,11 +3627,13 @@ static void MeltTab(const PvGeo& G, float slabCx, float slabW, float slabR) {
     for (int y = y0; y < y1; y++) {
         UINT32* row = g_dock.px + (size_t)y * g_dock.w;
         float py = y + 0.5f;
+        float neck = Clamp01((py-G.edge+22*s)/(22*s));
+        float bend = neck*neck*std::clamp(g_baseX.x-g_pvX.x,-12.f,12.f)*s;
         for (int x = x0; x < x1; x++) {
             float pxx = x + 0.5f;
             float ds = SdBox(pxx, py, slabCx, scy, shx, shy, slabR);
             if (ds < -1.5f) continue;  // inside the slab: icons live there
-            float dt = SdBox(pxx, py, tcx, tcy, thx, thy, tr);
+            float dt = SdBox(pxx, py, tcx+bend, tcy, thx, thy, tr);
             float h = Clamp01(0.5f + 0.5f * (ds - dt) / k);
             float d = Lerp(ds, dt, h) - k * h * (1 - h);
             float a = Clamp01(0.5f - d);
@@ -3552,14 +3685,7 @@ static void RenderDock() {
     auto X = [&](float logical) { return cx + logical * s; };
 
     float sp = Clamp01(g_startPress.x);
-    DrawStartGlyph(g, X(StartX()), cy, iconN * 0.62f * (1 - 0.08f * sp), ca * (1 - 0.35f * sp));
-
-    if (AliveCount() > 0) {
-        float dx = X(-g_slabW.x / 2 + PADX + g_iconSize + GAP + DIV_W / 2);
-        float dh = iconN * 0.5f;
-        SolidBrush db(Color(A8(0.16f * ca), 255, 255, 255));
-        g.FillRectangle(&db, RectF(roundf(dx) - 0.5f * s, cy - dh / 2, 1.0f * s, dh));
-    }
+    DrawStartGlyph(g, X(StartX()), cy, iconN * .74f * (1 - 0.08f * sp), ca * (1 - 0.35f * sp));
 
     ULONGLONG now = GetTickCount64();
     for (App* a : g_apps) {
@@ -3676,11 +3802,56 @@ static void IconChevron(Gdiplus::Graphics& g, float cx, float cy, float u, Gdipl
     StrokeIn(g, p, cx, cy, u, c);
 }
 
-// controls are bare icons; a rounded-square plate fades in only under the cursor
-static void HoverPlate(Gdiplus::Graphics& g, const Gdiplus::RectF& r, float hover, float press, float a, float rad) {
-    float al = (0.09f + 0.04f * press) * hover * a;
-    if (al < 0.004f) return;
-    FillRound(g, Gdiplus::Color(A8(al), 255, 255, 255), r, rad);
+static float Phase(float value,float start,float end) {
+    float x=Clamp01((value-start)/(end-start));
+    return x*x*(3-2*x);
+}
+
+static void Cover(Gdiplus::Graphics& g,Gdiplus::RectF box,float alpha) {
+    using namespace Gdiplus;
+    auto save=g.Save();
+    GraphicsPath border;
+    RoundPath(border,box,box.Width*.22f);
+    g.SetClip(&border,CombineModeIntersect);
+    float t=g_track.t?Clamp01(g_track.x):1;
+    RectF previous=box;
+
+    if (g_previousArt && t<1) DrawBitmapAlpha(g,g_previousArt,previous,alpha*(1-t));
+
+    if (g_mv.art) DrawBitmapAlpha(g,g_mv.art,box,alpha*t);
+    else {
+        FillRound(g,Color(A8(.12f*alpha),255,255,255),box,box.Width*.22f);
+        IconNote(g,box.X+box.Width/2,box.Y+box.Height/2,box.Width/48,Color(A8(.74f*alpha),255,255,255));
+    }
+    g.Restore(save);
+}
+
+static void TrackText(Gdiplus::Graphics& g,Gdiplus::RectF box,float alpha,bool scroll) {
+    using namespace Gdiplus;
+    auto save=g.Save();
+    g.SetClip(box,CombineModeIntersect);
+    float s=Scale(),t=g_track.t?Clamp01(g_track.x):1;
+    Color white(255,255,255,255);
+    RectF line(box.X,box.Y,box.Width,21*s);
+    if (t<1) {
+
+        Text(g,g_oldTitle,g_ffSemi,13*s,line,Fade(white,alpha*(1-t)));
+
+    }
+    if (scroll && g_scrollSince && GetTickCount64()>g_scrollSince+450) {
+        Font f(g_ffSemi,13*s,FontStyleRegular,UnitPixel);
+        RectF size;
+        g.MeasureString(g_mv.title.c_str(),-1,&f,PointF(0,0),&size);
+        float extra=size.Width+4*s-line.Width;
+        if (extra>0) {
+            float u=fmodf((GetTickCount64()-g_scrollSince-450)*.032f*s,2*extra+48*s);
+            line.X-=std::clamp(min(u,2*extra+24*s-u),0.f,extra);
+            line.Width+=extra;
+        }
+    }
+    Text(g,g_mv.title,g_ffSemi,13*s,line,Fade(white,alpha*t));
+    Text(g,g_mv.artist,g_ffText,11.8f*s,RectF(box.X,box.Y+21*s,box.Width,18*s),Fade(white,.65f*alpha*t));
+    g.Restore(save);
 }
 
 static void RenderTop() {
@@ -3705,124 +3876,99 @@ static void RenderTop() {
     g.SetClip(&path);
 
     Color white(255, 255, 255, 255);
-    float a0 = Clamp01(1 - open * 4) * Clamp01((g_th.x - PILL_H * 0.5f) / (PILL_H * 0.5f));
-    if (a0 > 0.01f)
-        Text(g, TimeString(), g_ffSemi, 12.5f * s, RectF(winW / 2.0f - 60 * s, 0, 120 * s, PILL_H * s - 1.5f * s),
-             Color(A8(a0), 255, 255, 255), StringAlignmentCenter);
-
-    float a1 = Clamp01((open - 0.6f) / 0.4f);
-    a1 = a1 * a1 * (3 - 2 * a1);
-    if (a1 <= 0.01f) {
-        g.ResetClip();
-        return;
+    float card=Phase(g_card.x,.03f,.92f),visible=Phase(g_th.x,5,PILL_H);
+    float center=winW*.5f;
+    TopLayout L=GetTopLayout();
+    float left=L.left;
+    if (g_hudEnabled && g_activity.progress>=0) {
+        float width=W-2*TopR()*s;
+        FillRound(g,Color(235,109,194,255),RectF(cx-width/2,H-3*s,max(2*s,width*g_activity.progress),2*s),s);
     }
-    TopLayout L = GetTopLayout();
-    Matrix m;
-    m.Translate(0, -(1 - a1) * 6 * s);
-    g.SetTransform(&m);
-    float left = L.left;
-    const float pad = 18;
-
-    // row 1: time, date, battery, settings, tray
-    Text(g, TimeString(), g_ffDisplay, 31 * s, RectF(left + 17 * s, 12 * s, 200 * s, 40 * s), Fade(white, a1));
-    Text(g, DateString(), g_ffText, 12 * s, RectF(left + 19 * s, 50 * s, 200 * s, 18 * s), Fade(white, 0.48f * a1));
-    {
-        RectF gr = L.gear;
-        HoverPlate(g, gr, g_hz[Z_GEAR], g_pz[Z_GEAR], a1, 8 * s);
-        IconSliders(g, gr.X + gr.Width / 2, gr.Y + gr.Height / 2, 0.8f * s * (1 - 0.06f * g_pz[Z_GEAR]),
-                    Fade(white, 0.9f * a1));
-        RectF tr = L.tray;
-        HoverPlate(g, tr, g_hz[Z_TRAY], g_pz[Z_TRAY], a1, 8 * s);
-        IconChevron(g, tr.X + tr.Width / 2, tr.Y + tr.Height / 2, 0.95f * s * (1 - 0.06f * g_pz[Z_TRAY]),
-                    Fade(white, 0.9f * a1), TrayProgress());
-        if (g_batt >= 0) {
-            float bx = gr.X - 34 * s;
-            DrawBattery(g, bx, gr.Y + gr.Height / 2, s, 0.85f * a1);
-            Text(g, std::to_wstring(g_batt) + L"%", g_ffSemi, 11.5f * s, RectF(bx - 40 * s, gr.Y, 36 * s, gr.Height),
-                 Fade(white, 0.7f * a1), StringAlignmentFar);
+    float idle=visible*(1-card)*(1-Phase(g_tw.x,PW-62,PW-24));
+    float coverAlpha=g_mv.playing ? idle*Phase(g_tw.x,96,114) : 0;
+    if (idle>.001f) {
+        if (coverAlpha>.01f)
+            Cover(g,RectF(roundf(center-44*s),roundf(5*s),roundf(18*s),roundf(18*s)),coverAlpha);
+        float offset=g_mv.playing ? 12*s*Phase(g_tw.x,96,114) : 0;
+        Text(g,TimeString(),g_ffSemi,13*s,RectF(center-46*s+offset,0,92*s,27*s),
+             Fade(white,idle),StringAlignmentCenter);
+    }
+    if (card>.01f) {
+        card*=Phase(g_tw.x,240,302);
+        float x=center-138*s;
+        {
+            float ix=x+18*s;
+            Color ink=Fade(white,card);
+            if (g_kind==Hud::Bluetooth) IconBluetooth(g,ix,30*s,1.3f*s,ink);
+            if (g_kind==Hud::Notice) IconBell(g,ix,30*s,1.25f*s,ink);
+            if (g_kind==Hud::Power) {
+                auto now=GetTickCount64();
+                float u=Clamp01(1-(g_until>now?(g_until-now)/2250.f:0));
+                FillRound(g,Color(A8(.28f*card*(1-u)),70,245,140),RectF(x,0,276*s*u,H),8*s);
+                DrawBattery(g,x+5*s,30*s,s,card);
+            }
+            Text(g,g_heading,g_ffSemi,13*s,RectF(x+44*s,9*s,230*s,21*s),ink);
+            Text(g,g_detail,g_ffText,12*s,RectF(x+44*s,30*s,230*s,19*s),Fade(white,.72f*card));
         }
     }
-
-    // row 2: tiles, icons only
-    for (int i = 0; i < 3; i++) {
-        RectF t = L.tile[i];
-        float k = 1 - 0.03f * g_pz[i];
-        RectF tr(t.X + t.Width * (1 - k) / 2, t.Y + t.Height * (1 - k) / 2, t.Width * k, t.Height * k);
-        HoverPlate(g, tr, g_hz[i], g_pz[i], a1, 12 * s);
-        float icx = tr.X + tr.Width / 2, icy = tr.Y + tr.Height / 2;
-        Color ic = Fade(white, 0.92f * a1);
-        if (i == 0) {
-            if (g_netKind == 2) IconEthernet(g, icx, icy, 0.92f * s, ic);
-            else IconWifi(g, icx, icy - 1.0f * s, 0.92f * s, ic, g_wifiSignal > 66 ? 3 : g_wifiSignal > 33 ? 2 : 1,
-                          g_netKind == 0);
-        } else if (i == 1) {
-            IconBluetooth(g, icx, icy, 0.86f * s, ic);
-        } else {
-            IconBell(g, icx, icy, 0.86f * s, ic);
-        }
+    // Each group fades at its final coordinates. The panel springs own all motion.
+    float fit=Phase(g_tw.x,PW-34,PW-3);
+    float a1=Phase(open,.30f,.66f)*Phase(g_tw.x,PW-40,PW-8);
+    if (a1<=.001f) return;
+    auto ink=[&](int z,float base,float alpha) {
+        return Fade(white,alpha*Lerp(base,1.f,g_hz[z])*(1-.32f*g_pz[z]));
+    };
+    auto X=[](RectF r) { return r.X+r.Width*.5f; };
+    auto Y=[](RectF r) { return r.Y+r.Height*.5f; };
+    Text(g,TimeString(),g_ffDisplay,20*s,RectF(left+20*s,16*s,106*s,31*s),Fade(white,a1));
+    float dateWidth=(g_batt>=0?148:222)*s;
+    Text(g,DateString(),g_ffText,12*s,RectF(left+128*s,17*s,dateWidth,30*s),
+         Fade(white,.65f*a1),g_batt>=0?StringAlignmentCenter:StringAlignmentFar);
+    if (g_batt>=0) {
+        DrawBattery(g,left+327*s,32*s,s,.92f*a1);
+        Text(g,std::to_wstring(g_batt)+L"%",g_ffSemi,12*s,RectF(left+280*s,17*s,40*s,30*s),
+             Fade(white,.78f*a1),StringAlignmentFar);
     }
 
-    // row 3: media
-    {
-        RectF cv = L.cover;
-        if (g_mv.art) {
-            Region old;
-            g.GetClip(&old);
-            GraphicsPath rp;
-            RoundPath(rp, cv, 9 * s);
-            g.SetClip(&rp, CombineModeIntersect);
-            DrawBitmapAlpha(g, g_mv.art, cv, a1);
-            g.SetClip(&old);
-        } else {
-            FillRound(g, Color(A8(0.07f * a1), 255, 255, 255), cv, 9 * s);
-            IconNote(g, cv.X + cv.Width / 2, cv.Y + cv.Height / 2, 1.0f * s, Fade(white, 0.4f * a1));
-        }
-        float tx0 = cv.GetRight() + 12 * s, tw = L.prev.X - 6 * s - tx0;
-        if (g_mv.has && !g_mv.title.empty()) {
-            Text(g, g_mv.title, g_ffSemi, 12.5f * s, RectF(tx0, cv.Y + 3 * s, tw, 19 * s), Fade(white, 0.95f * a1));
-            Text(g, g_mv.artist, g_ffText, 11.5f * s, RectF(tx0, cv.Y + 22 * s, tw, 17 * s), Fade(white, 0.5f * a1));
-        } else {
-            Text(g, L"Not playing", g_ffText, 12 * s, RectF(tx0, cv.Y, tw, cv.Height), Fade(white, 0.42f * a1));
-        }
-        float en = g_mv.has ? 1.0f : 0.35f;
-        RectF bs[3] = {L.prev, L.play, L.next};
-        int kinds[3] = {0, g_mv.playing ? 3 : 1, 2};
-        for (int i = 0; i < 3; i++) {
-            int z = Z_PREV + i;
-            HoverPlate(g, bs[i], g_mv.has ? g_hz[z] : 0.0f, g_pz[z], a1, 8 * s);
-            float k = 0.6f * (i == 1 ? 1.08f : 1.0f) * (1 - 0.08f * g_pz[z]);
-            DrawTransport(g, kinds[i], bs[i].X + bs[i].Width / 2, bs[i].Y + bs[i].Height / 2, k * s,
-                          Fade(white, 0.92f * en * a1));
-        }
-    }
+    float media=Phase(open,.55f,.86f)*fit;
+    Cover(g,L.cover,media);
+    float tx0=L.cover.GetRight()+13*s;
+    RectF label(tx0,L.cover.Y+6*s,L.prev.X-tx0-4*s,41*s);
+    if (g_mv.has && !g_mv.title.empty()) TrackText(g,label,media,true);
+    else Text(g,L"Not playing",g_ffText,13*s,label,Fade(white,.56f*media));
 
-    // row 4: volume, speaker + tick ruler with an accent cursor
-    {
-        RectF mr = L.mute;
-        HoverPlate(g, mr, g_hz[Z_MUTE], g_pz[Z_MUTE], a1, 8 * s);
-        IconSpeaker(g, mr.X + mr.Width / 2, mr.Y + mr.Height / 2, 0.82f * s, Fade(white, 0.9f * a1), g_vol,
-                    g_mute || g_vol < 0.005f);
-        RectF sl = L.slider;
-        float v = Clamp01(g_volDisp.x);
-        float dim = g_mute ? 0.4f : 1.0f;
-        const int N = 29;
-        float mid = sl.Y + sl.Height / 2;
-        for (int i = 0; i < N; i++) {
-            float f = i / (float)(N - 1);
-            float x = sl.X + f * sl.Width;
-            bool lit = f <= v + 0.0001f;
-            float th = (i % 7 == 0 ? 11.0f : 7.0f) * s;
-            float ta = lit ? 0.85f * dim : 0.2f;
-            FillRound(g, Color(A8(ta * a1), 255, 255, 255), RectF(x - 0.8f * s, mid - th / 2, 1.6f * s, th), 0.8f * s);
-        }
-        float kx = sl.X + v * sl.Width;
-        float kh = (19 + 3 * g_hz[Z_SLIDER]) * s;
-        Color kc = g_mute ? Color(A8(0.5f * a1), 150, 150, 150) : Fade(kAccent, a1);
-        FillRound(g, kc, RectF(kx - 1.4f * s, mid - kh / 2, 2.8f * s, kh), 1.4f * s);
-        std::wstring pct = g_volOk ? std::to_wstring((int)lroundf(g_vol * 100)) : L"-";
-        Text(g, pct, g_ffSemi, 12 * s, RectF(sl.X + sl.Width + 4 * s, sl.Y, 34 * s, sl.Height), Fade(white, 0.75f * a1),
-             StringAlignmentFar);
+    float enabled=media*(g_mv.has?1.f:.35f);
+    DrawTransport(g,0,X(L.prev),Y(L.prev),.72f*s,ink(Z_PREV,.71f,enabled));
+    DrawTransport(g,2,X(L.next),Y(L.next),.72f*s,ink(Z_NEXT,.71f,enabled));
+    float px=X(L.play),py=Y(L.play);
+    float radius=17*s;
+    SolidBrush disc(ink(Z_PLAY,.87f,enabled));
+    g.FillEllipse(&disc,px-radius,py-radius,2*radius,2*radius);
+    DrawTransport(g,g_mv.playing?3:1,px,py,.74f*s,Color(A8(media),0,0,0));
+
+    float volume=Phase(open,.68f,.92f)*fit;
+    IconSpeaker(g,X(L.mute),Y(L.mute),s,ink(Z_MUTE,.76f,volume),g_vol,g_mute||g_vol<.005f);
+    RectF sl=L.slider;
+    float v=Clamp01(g_volDisp.x);
+    float thickness=(4+2*g_hz[Z_SLIDER])*s;
+    RectF rail(sl.X,Y(sl)-thickness/2,sl.Width,thickness);
+    FillRound(g,Color(A8(volume),43,43,46),rail,thickness/2);
+    if (v>0) {
+        rail.Width=max(thickness,sl.Width*v);
+        FillRound(g,ink(Z_SLIDER,g_mute?.38f:.85f,volume),rail,thickness/2);
     }
+    Text(g,g_volOk?std::to_wstring((int)lroundf(g_vol*100)):L"-",g_ffSemi,12*s,
+         RectF(left+318*s,sl.Y,32*s,sl.Height),ink(Z_SLIDER,.72f,volume),StringAlignmentFar);
+
+    float tools=Phase(open,.85f,.995f)*fit;
+    auto wifi=L.tile[0],bt=L.tile[1],bell=L.tile[2];
+    Color network=ink(Z_WIFI,g_netKind?.79f:.45f,tools);
+    if (g_netKind==2) IconEthernet(g,X(wifi),Y(wifi),1.1f*s,network);
+    else IconWifi(g,X(wifi),Y(wifi),1.18f*s,network,g_wifiSignal>66?3:g_wifiSignal>33?2:1,g_netKind==0);
+    IconBluetooth(g,X(bt),Y(bt),1.18f*s,ink(Z_BT,g_activity.headset.empty()?.57f:.86f,tools));
+    IconBell(g,X(bell),Y(bell),1.12f*s,ink(Z_NOTIF,.71f,tools));
+    IconSliders(g,X(L.gear),Y(L.gear),1.11f*s,ink(Z_GEAR,.71f,tools));
+    IconChevron(g,X(L.tray),Y(L.tray),1.28f*s,ink(Z_TRAY,.71f,tools),TrayProgress());
 
     // tray strip
     if (tx > 0.5f) {
@@ -3837,21 +3983,18 @@ static void RenderTop() {
         int n = (int)lroundf(16 * s);
         if (TrayPaged()) {
             RectF c = TrayCell(L, TRAY_MAX - 1);
-            HoverPlate(g, c, g_hz[Z_TRAYPAGE], g_pz[Z_TRAYPAGE], ta, 8 * s);
             std::wstring page = std::to_wstring(g_trayPage + 1) + L"/" +
                                 std::to_wstring(TrayPageCount((int)g_tv.size()));
-            Text(g, page, g_ffSemi, 10 * s, c, Fade(white, 0.8f * ta), StringAlignmentCenter);
+            Text(g, page, g_ffSemi, 10 * s, c, ink(Z_TRAYPAGE,.73f,ta), StringAlignmentCenter);
         }
         for (int slot = 0; slot < TrayPageItems(); ++slot) {
             int i = TrayPageStart() + slot;
             RectF c = TrayCell(L, slot);
             float hv = g_thz[slot];
-            if (hv > 0.01f) FillRound(g, Color(A8((0.06f + 0.04f * hv) * hv * ta), 255, 255, 255), RectF(c.X + 2 * s, c.Y + 2 * s, c.Width - 4 * s, c.Height - 4 * s), 9 * s);
             if (g_tv[i].bmp)
-                DrawBitmapAlpha(g, g_tv[i].bmp, RectF(roundf(c.X + (c.Width - n) / 2), roundf(c.Y + (c.Height - n) / 2), (float)n, (float)n), ta);
+                DrawBitmapAlpha(g, g_tv[i].bmp, RectF(roundf(c.X + (c.Width - n) / 2), roundf(c.Y + (c.Height - n) / 2), (float)n, (float)n), ta*(.8f+.2f*hv));
         }
     }
-    (void)pad;
     g.ResetTransform();
     g.ResetClip();
 }
@@ -3951,7 +4094,7 @@ static void TopLogic(ULONGLONG now, POINT pt, const RECT& mon) {
     int dx = abs(pt.x - mid);
     bool lbutton = (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
     bool hot = pt.y <= mon.top + 1 && pt.y >= mon.top - 1 && dx <= (int)(150 * s);
-    bool inPill = dx <= (int)((PILL_W / 2 + 16) * s) && pt.y <= mon.top + (int)((PILL_H + 8) * s) && pt.y >= mon.top - 1;
+    bool inPill = dx <= (int)((max(PILL_W, g_tw.x) / 2 + 16) * s) && pt.y <= mon.top + (int)((PILL_H + 8) * s) && pt.y >= mon.top - 1;
     // the panel is centred on the screen and the tray strip extends it to the right
     bool inPanel = pt.x >= mid - (int)((g_tw.x / 2 + 16) * s) - 6 &&
                    pt.x <= mid + (int)((g_tw.x / 2 + g_trayX.x + 16) * s) + 6 &&
@@ -4012,6 +4155,53 @@ static void TopLogic(ULONGLONG now, POINT pt, const RECT& mon) {
     }
 }
 
+static void PollActivity(ULONGLONG now,POINT pt,const RECT& mon) {
+    bool enabled=g_topIsland && g_hudEnabled;
+    g_monitor.store(enabled);
+    if (InterlockedCompareExchange(&g_mediaDirty,0,0)) {
+        auto oldTitle=g_mv.title, oldArtist=g_mv.artist;
+        PullMedia();
+        g_topDirty=true;
+        if (g_mv.has && !g_mv.title.empty() && (oldTitle!=g_mv.title || oldArtist!=g_mv.artist)) {
+            g_oldTitle=oldTitle;
+            g_track.Snap(0); g_track.t=1;
+        }
+    }
+    if (g_topState==2) {
+        TopLayout l=GetTopLayout();
+        float px=pt.x-(mon.left+mon.right)/2+g_top.w/2.f;
+        if (px>=l.cover.GetRight() && px<l.prev.X && pt.y-mon.top>=l.cover.Y && pt.y-mon.top<=l.cover.GetBottom()) {
+            if (!g_scrollSince) g_scrollSince=now;
+        } else g_scrollSince=0;
+    } else g_scrollSince=0;
+    if (!enabled) { g_until=0; return; }
+    if (!TopActive()) g_until=0;
+    static ULONGLONG next=0;
+    if (now<next) return;
+    next=now+500;
+    bool charging=g_charging;
+    int prev=g_batt;
+    ReadBattery();
+    if (prev!=g_batt || charging!=g_charging) g_topDirty=true;
+    if (prev>=0 && !charging && g_charging && g_batt>=0)
+        ShowCard(Hud::Power,L"Charging",std::to_wstring(g_batt)+L"%",2250);
+    ActivityState latest;
+    { std::lock_guard<std::mutex> guard(g_activityLock); latest=g_observed; }
+    if (latest.valid && g_activity.valid && !latest.headset.empty() && latest.headset!=g_activity.headset)
+        ShowCard(Hud::Bluetooth,latest.headset,latest.battery<0?L"Connected":std::to_wstring(latest.battery)+L"%",2500);
+    if (latest.progress!=g_activity.progress || latest.headset!=g_activity.headset) g_topDirty=true;
+    g_activity=latest;
+    std::wstring title,body;
+    EnterCriticalSection(&g_trayCs);
+    title.swap(g_balloonTitle); body.swap(g_balloonBody);
+    LeaveCriticalSection(&g_trayCs);
+    if (!body.empty()) {
+        QUERY_USER_NOTIFICATION_STATE state;
+        if (SUCCEEDED(SHQueryUserNotificationState(&state)) && state==QUNS_ACCEPTS_NOTIFICATIONS)
+            ShowCard(Hud::Notice,title.empty()?L"Notification":title,body,3200);
+    }
+}
+
 static void Poll(ULONGLONG now) {
     RECT mon = PrimaryMon();
     POINT pt;
@@ -4034,21 +4224,26 @@ static void Poll(ULONGLONG now) {
         g_startOpen = !g_replaceStart && IsStartSurface(fg);
         UpdateActive();
     }
-    if (PullMedia()) g_topDirty = true;
+    PollActivity(now,pt,mon);
     if (PullTray()) g_topDirty = true;
     DockLogic(now, pt, mon);
     TopLogic(now, pt, mon);
 }
 
-// Every spring is critically damped: things glide into place and stop,
-// nothing bounces or wobbles.
+// Each animated property keeps its velocity when retargeted.
 static bool StepDock(float dt) {
     bool anim = false;
     bool showing = g_reveal.t > 0.5f;
     g_reveal.eps = 0.001f;
     anim |= g_reveal.Step(dt, showing ? 130.0f : (g_startOpen ? 380.0f : 200.0f), 1.0f);
-    anim |= g_ln.Step(dt, g_ln.t > 0.5f ? 130.0f : 200.0f, 1.0f);
-    anim |= Follow(g_lnScroll, g_lnScrollT, dt, 18);
+    anim |= g_ln.Step(dt, g_ln.t > .5f ? 115.f : 165.f, 1.f);
+    g_scroll.t=g_lnScrollT;
+    if (g_lnScrollDrag || !g_lnOpen) g_scroll.Snap(g_lnScrollT);
+    g_scroll.eps=.00005f;
+    anim |= g_scroll.Step(dt,220,1.f);
+    if (g_lnScroll!=g_scroll.x) g_dockDirty=true;
+    g_lnScroll=g_scroll.x;
+
     anim |= Follow(g_lnBtnHz[0], g_lnBtnHover == 1 ? 1.0f : 0.0f, dt, 14);
     anim |= Follow(g_lnBtnHz[1], g_lnBtnHover == 2 ? 1.0f : 0.0f, dt, 14);
     if (g_lnOpen) {
@@ -4064,7 +4259,10 @@ static bool StepDock(float dt) {
     SyncPreviewWins();
     anim |= g_pv.Step(dt, g_pv.t > 0.5f ? 150.0f : 220.0f, 1.0f);
     anim |= g_pvW.Step(dt, 200, 1.0f);
-    anim |= g_pvX.Step(dt, 190, 1.0f);
+    g_baseX.t=g_pvX.t;
+    anim |= g_baseX.Step(dt,320,1.f);
+    anim |= g_content.Step(dt,750,1);
+    anim |= g_pvX.Step(dt,175,1.f);
     for (int i = 0; i < PRV_MAX; i++) anim |= Follow(g_pvHz[i], g_pvHover == i ? 1.0f : 0.0f, dt, 14);
     if (!g_pvOpen && g_pv.x <= 0.0f && g_pvApp) {
         DropThumbs();
@@ -4077,7 +4275,7 @@ static bool StepDock(float dt) {
         App* a = g_apps[i];
         anim |= a->pos.Step(dt, 170, 1.0f);
         anim |= a->appear.Step(dt, 150, 1.0f);
-        anim |= a->press.Step(dt, 700, 1.0f);
+        anim |= a->press.Step(dt, 460, 1.f);
         anim |= a->active.Step(dt, 260, 1.0f);
         if (a->wins.empty() && a->launchUntil > now) anim = true;
         if (!a->alive && a->appear.t == 0 && a->appear.x <= 0.01f) {
@@ -4110,11 +4308,14 @@ static bool StepDock(float dt) {
 static bool StepTop(float dt) {
     bool anim = false;
     bool opening = g_th.t > g_th.x;
-    anim |= g_th.Step(dt, opening ? 130.0f : 200.0f, 1.0f);
-    anim |= g_tw.Step(dt, opening ? 150.0f : 200.0f, 1.0f);
+    anim |= g_card.Step(dt,195,1);
+    anim |= g_track.Step(dt,155,1.f);
+    if (g_scrollSince || (g_kind==Hud::Power && g_card.t)) anim=true;
+    anim |= g_th.Step(dt,opening ? 115.f : 170.f, 1.f);
+    anim |= g_tw.Step(dt,opening ? 190.f : 155.f, 1.f);
     anim |= g_trayX.Step(dt, g_trayX.t > g_trayX.x ? 150.0f : 220.0f, 1.0f);
     g_volDisp.eps = 0.001f;
-    anim |= g_volDisp.Step(dt, 500, 1.0f);
+    anim |= g_volDisp.Step(dt,300,1.f);
     for (int i = 0; i < Z_COUNT; i++) {
         anim |= Follow(g_hz[i], g_topHover == i ? 1.0f : 0.0f, dt, 14);
         anim |= Follow(g_pz[i], g_topPress == i ? 1.0f : 0.0f, dt, 26);
@@ -4250,7 +4451,7 @@ static void LauncherMenu(HWND owner, LApp* a, POINT pt) {
         SaveLPins();
         float keep = g_lnScrollT;
         FilterLauncher();
-        g_lnScrollT = keep;
+        g_lnScrollT = min(keep, LMaxScroll(GetLLayout()));
     } else if (cmd == 3) {
         if (onDock) g_pins.erase(std::remove_if(g_pins.begin(), g_pins.end(), [&](auto& p) { return IEq(p, launch); }), g_pins.end());
         else g_pins.push_back(launch);
@@ -4656,7 +4857,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         if (!isDock && TopActive()) {
-            if (!g_epv) ReadVolume(true);
+            if (!g_volDrag) ReadVolume(true);
             int d = GET_WHEEL_DELTA_WPARAM(wp);
             SetVolume(g_vol + (d > 0 ? 0.02f : -0.02f));
         }
@@ -4686,7 +4887,6 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 // thread
 // ======================================================================
 static HANDLE g_thread = nullptr;
-static HANDLE g_stopEvent = nullptr;
 static ULONG_PTR g_gdipToken = 0;
 
 static void CALLBACK ShellWinEventProc(HWINEVENTHOOK, DWORD event, HWND, LONG idObject, LONG, DWORD, DWORD) {
@@ -4744,6 +4944,8 @@ static DWORD WINAPI DockThread(LPVOID) {
         HWINEVENTHOOK evCloak = SetWinEventHook(EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED, nullptr,
                                                 ShellWinEventProc, 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
         StartMedia();
+        g_monitor.store(g_topIsland && g_hudEnabled);
+        HANDLE monitor=CreateThread(nullptr,0,ActivityThread,nullptr,0,nullptr);
         StartTray(g_dock.hwnd);
         g_replaceStart = g_replaceStartSetting;
         UpdateKbHook();
@@ -4795,7 +4997,7 @@ static DWORD WINAPI DockThread(LPVOID) {
                 if (FAILED(DwmFlush())) WaitForSingleObject(g_stopEvent, 7);
             } else {
                 bool activeUi = g_lnOpen || g_pvOpen || g_topState > 0 || g_dockWant;
-                DWORD waitMs = activeUi ? 50 : 150;
+                DWORD waitMs = activeUi ? 40 : 150;
                 DWORD w = MsgWaitForMultipleObjects(1, &g_stopEvent, FALSE, waitMs, QS_ALLINPUT);
                 if (w == WAIT_OBJECT_0) break;
             }
@@ -4804,6 +5006,9 @@ static DWORD WINAPI DockThread(LPVOID) {
         if (evCloak) UnhookWinEvent(evCloak);
         DeregisterShellHookWindow(g_dock.hwnd);
         StopTray();
+        SetEvent(g_stopEvent);
+        if (monitor) { WaitForSingleObject(monitor,INFINITE); CloseHandle(monitor); }
+        delete g_previousArt; g_previousArt=nullptr;
         StopMedia();
     }
     DropThumbs();
