@@ -2,7 +2,7 @@
 // @id              notch-dock
 // @name            Notch Dock
 // @description     Replaces the taskbar with a pure black notch dock that grows out of the bottom edge, and a top notch: hover shows the time, click opens the controls.
-// @version         1.2.1
+// @version         1.2.3
 // @author          alyx
 // @github          https://github.com/humblestar507
 // @homepage        https://github.com/humblestar507/notch-dock
@@ -3303,7 +3303,6 @@ static const float PRV_TH = 124, PRV_TITLE = 24, PRV_GAP = 8, PRV_PAD = 10, PRV_
 static const float PRV_H = PRV_PAD + PRV_TITLE + PRV_TH + PRV_PAD;
 static const float PRV_R = 16, PRV_F = 14;  // convex top corners, concave shoulders into the dock
 static const int PRV_MAX = 4;
-static Spring g_content, g_baseX;
 static Spring g_pv, g_pvW, g_pvX;  // open, tab width, tab centre (logical px from the dock centre)
 static bool g_pvOpen = false;
 static App* g_pvApp = nullptr;
@@ -3367,8 +3366,6 @@ static void MeasurePreview() {
 
 static void SetPreviewApp(App* a) {
     DropThumbs();
-    g_content.Snap(0);
-    g_content.t=1;
     g_pvApp = a;
     g_pvWins = PvWinsOf(a);
     g_pvTitles.clear();
@@ -3381,13 +3378,13 @@ static void SetPreviewApp(App* a) {
         if (FAILED(DwmRegisterThumbnail(g_dock.hwnd, h, &th))) th = nullptr;
         g_pvThumbs.push_back(th);
     }
-    g_pvW.eps = g_pvX.eps = g_baseX.eps = .0005f;
+    g_pvW.eps = g_pvX.eps = 0.02f;
     MeasurePreview();
     float half = (PrimaryMon().right - PrimaryMon().left) / Scale() / 2 - g_pvW.t / 2 - PRV_F - 6;
     g_pvX.t = fmaxf(-half, fminf(half, a->pos.t));
     if (g_pv.x < 0.02f) {
         g_pvW.Snap(g_pvW.t);
-        g_pvX.Snap(g_pvX.t); g_baseX.Snap(g_pvX.t);
+        g_pvX.Snap(g_pvX.t);
     }
     g_pvHover = g_pvPress = -1;
     g_dockDirty = true;
@@ -3417,7 +3414,7 @@ struct PvGeo {
 static PvGeo GetPvGeo() {
     float s = Scale(), pv = Clamp01(g_pv.x);
     PvGeo G;
-    G.edge = g_dock.h - (SlabH() * Clamp01(g_reveal.x)) * s;
+    G.edge = g_dock.h - SlabH() * Clamp01(g_reveal.x) * s;
     G.h = PRV_H * pv * s;
     G.w = Lerp(g_iconSize + 16.0f, g_pvW.x, pv) * s;
     G.cx = g_dock.w / 2.0f + g_pvX.x * s;
@@ -3467,7 +3464,7 @@ static int HitPreviewClose(int x, int y) {
 static float PvContentAlpha() {
     float a = Clamp01((g_pv.x - 0.6f) / 0.4f);
     a = a * a * (3 - 2 * a);
-    return g_content.x * a * Clamp01(1 - fabsf(g_pvW.x - g_pvW.t) / 16);
+    return a * Clamp01(1 - fabsf(g_pvW.x - g_pvW.t) / 16);
 }
 
 static RECT PvThumbRect(int i) {
@@ -3548,8 +3545,7 @@ static void PreviewLogic(ULONGLONG now, POINT pt, const RECT& dr) {
     bool runnable = h && h->alive && !h->wins.empty();
     if (runnable && h != g_pvSuppress) {
         if (g_pvOpen) {
-            if (h != g_pvApp && now-g_hoverSince>=65 && g_content.x < .08f) SetPreviewApp(h);
-            g_content.t = h != g_pvApp && now-g_hoverSince>=65 ? 0 : 1;
+            if (h != g_pvApp) SetPreviewApp(h);
             g_pvLeaveAt = 0;
         } else if (now - g_hoverSince >= 450 && !(GetAsyncKeyState(VK_LBUTTON) & 0x8000)) {
             OpenPreview(h);
@@ -3557,7 +3553,6 @@ static void PreviewLogic(ULONGLONG now, POINT pt, const RECT& dr) {
         return;
     }
     if (!g_pvOpen) return;
-    g_content.t=1;
     if (!h && PtInRect(&dr, pt)) {
         g_pvLeaveAt = 0;
         return;
@@ -3590,7 +3585,7 @@ static void DrawStartGlyph(Gdiplus::Graphics& g, float cx, float cy, float size,
     Color ink(A8(alpha * .96f), 255, 255, 255);
     for (int i = 0; i < 4; ++i) {
         RectF tile(x + (i % 2) * (side + gap), y + (i / 2) * (side + gap), side, side);
-        FillRound(g, ink, tile, side * (i == 1 ? .5f : .23f));
+        FillRound(g, ink, tile, side * .23f);
     }
 }
 
@@ -3627,13 +3622,11 @@ static void MeltTab(const PvGeo& G, float slabCx, float slabW, float slabR) {
     for (int y = y0; y < y1; y++) {
         UINT32* row = g_dock.px + (size_t)y * g_dock.w;
         float py = y + 0.5f;
-        float neck = Clamp01((py-G.edge+22*s)/(22*s));
-        float bend = neck*neck*std::clamp(g_baseX.x-g_pvX.x,-12.f,12.f)*s;
         for (int x = x0; x < x1; x++) {
             float pxx = x + 0.5f;
             float ds = SdBox(pxx, py, slabCx, scy, shx, shy, slabR);
             if (ds < -1.5f) continue;  // inside the slab: icons live there
-            float dt = SdBox(pxx, py, tcx+bend, tcy, thx, thy, tr);
+            float dt = SdBox(pxx, py, tcx, tcy, thx, thy, tr);
             float h = Clamp01(0.5f + 0.5f * (ds - dt) / k);
             float d = Lerp(ds, dt, h) - k * h * (1 - h);
             float a = Clamp01(0.5f - d);
@@ -3755,32 +3748,35 @@ static void DrawBattery(Gdiplus::Graphics& g, float x, float cy, float s, float 
     FillRound(g, c, RectF(x + 2 * s, cy - h / 2 + 2 * s, (w - 4 * s) * f, h - 4 * s), 1.8f * s);
 }
 
-// transport glyphs: soft triangles with round joins
-static void RoundTriangle(Gdiplus::Graphics& g, const Gdiplus::Color& col, float cx, float cy, float h, bool right) {
-    using namespace Gdiplus;
-    float w = h * 0.86f, k = h * 0.09f, dir = right ? 1.0f : -1.0f;
-    float xBack = cx - dir * w / 2 + dir * k, xTip = cx + dir * w / 2 - dir * k;
-    PointF pts[3] = {PointF(xBack, cy - h / 2 + k * 1.2f), PointF(xBack, cy + h / 2 - k * 1.2f), PointF(xTip, cy)};
-    SolidBrush br(col);
-    g.FillPolygon(&br, pts, 3);
-    Pen pen(col, k * 2);
-    pen.SetLineJoin(LineJoinRound);
-    g.DrawPolygon(&pen, pts, 3);
-}
-
-// kind: 0 previous, 1 play, 2 next, 3 pause
+// Solid transport controls. Coordinates are in logical pixels.
 static void DrawTransport(Gdiplus::Graphics& g, int kind, float cx, float cy, float s, const Gdiplus::Color& col) {
     using namespace Gdiplus;
-    if (kind == 0 || kind == 2) {
-        float d = kind == 2 ? 1.0f : -1.0f;
-        RoundTriangle(g, col, cx - d * 2.5f * s, cy, 15 * s, kind == 2);
-        FillRound(g, col, RectF(cx + d * 7.0f * s - 1.7f * s, cy - 7.5f * s, 3.4f * s, 15 * s), 1.7f * s);
-    } else if (kind == 3) {
-        FillRound(g, col, RectF(cx - 7.2f * s, cy - 9.5f * s, 5.2f * s, 19 * s), 2.2f * s);
-        FillRound(g, col, RectF(cx + 2.0f * s, cy - 9.5f * s, 5.2f * s, 19 * s), 2.2f * s);
-    } else {
-        RoundTriangle(g, col, cx + 1.2f * s, cy, 20 * s, true);
+    if (kind == 3) {
+        for (float dx : {-6.f, 2.f})
+            FillRound(g, col, RectF(cx + dx*s, cy - 7*s, 4*s, 14*s), 2*s);
+        return;
     }
+    GraphicsPath path(FillModeWinding);
+    auto triangle = [&](float offset, float scale) {
+        float dir = kind == 0 ? -1.f : 1.f;
+        auto point = [&](float x, float y) {
+            return PointF(cx + dir*(offset + scale*x)*s, cy + scale*y*s);
+        };
+        path.StartFigure();
+        path.AddBezier(point(-9,-11), point(-9,-14), point(-8,-14.5f), point(-5,-13));
+        path.AddLine(point(-5,-13), point(12,-2));
+        path.AddBezier(point(12,-2), point(14, -0.7f), point(14,.7f), point(12,2));
+        path.AddLine(point(12,2), point(-5,13));
+        path.AddBezier(point(-5,13), point(-8,14.5f), point(-9,14), point(-9,11));
+        path.CloseFigure();
+    };
+    if (kind == 1) triangle(0,.5f);
+    else {
+        triangle(-4,.4f);
+        triangle(3.5f,.4f);
+    }
+    SolidBrush fill(col);
+    g.FillPath(&fill,&path);
 }
 
 static void IconNote(Gdiplus::Graphics& g, float cx, float cy, float u, Gdiplus::Color c) {
@@ -3938,13 +3934,9 @@ static void RenderTop() {
     else Text(g,L"Not playing",g_ffText,13*s,label,Fade(white,.56f*media));
 
     float enabled=media*(g_mv.has?1.f:.35f);
-    DrawTransport(g,0,X(L.prev),Y(L.prev),.72f*s,ink(Z_PREV,.71f,enabled));
-    DrawTransport(g,2,X(L.next),Y(L.next),.72f*s,ink(Z_NEXT,.71f,enabled));
-    float px=X(L.play),py=Y(L.play);
-    float radius=17*s;
-    SolidBrush disc(ink(Z_PLAY,.87f,enabled));
-    g.FillEllipse(&disc,px-radius,py-radius,2*radius,2*radius);
-    DrawTransport(g,g_mv.playing?3:1,px,py,.74f*s,Color(A8(media),0,0,0));
+    DrawTransport(g,0,X(L.prev),Y(L.prev),s,ink(Z_PREV,.94f,enabled));
+    DrawTransport(g,2,X(L.next),Y(L.next),s,ink(Z_NEXT,.94f,enabled));
+    DrawTransport(g,g_mv.playing?3:1,X(L.play),Y(L.play),s,ink(Z_PLAY,1.f,enabled));
 
     float volume=Phase(open,.68f,.92f)*fit;
     IconSpeaker(g,X(L.mute),Y(L.mute),s,ink(Z_MUTE,.76f,volume),g_vol,g_mute||g_vol<.005f);
@@ -4259,10 +4251,7 @@ static bool StepDock(float dt) {
     SyncPreviewWins();
     anim |= g_pv.Step(dt, g_pv.t > 0.5f ? 150.0f : 220.0f, 1.0f);
     anim |= g_pvW.Step(dt, 200, 1.0f);
-    g_baseX.t=g_pvX.t;
-    anim |= g_baseX.Step(dt,320,1.f);
-    anim |= g_content.Step(dt,750,1);
-    anim |= g_pvX.Step(dt,175,1.f);
+    anim |= g_pvX.Step(dt, 190, 1.0f);
     for (int i = 0; i < PRV_MAX; i++) anim |= Follow(g_pvHz[i], g_pvHover == i ? 1.0f : 0.0f, dt, 14);
     if (!g_pvOpen && g_pv.x <= 0.0f && g_pvApp) {
         DropThumbs();
