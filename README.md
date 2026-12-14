@@ -2,11 +2,11 @@
 
 Notch Dock is a single-file C++ [Windhawk](https://windhawk.net/) mod for Windows Explorer. It puts running apps along the bottom edge and media and system controls at the top.
 
-![Top panel with media playback and volume controls](images/top-notch.png)
+![Top panel with media playback and volume controls](images/top-notch.gif)
 
 Hover at the top center to see the clock and current artwork. Click to open the panel. Controls fade into place and brighten on hover. Changing tracks or adjusting volume leaves the panel closed.
 
-![Dock with fixed Start button](images/dock.png)
+![Dock sliding into view, switching apps and hiding](images/dock.gif)
 
 ## Dock and Start
 
@@ -15,9 +15,9 @@ Hover at the top center to see the clock and current artwork. Click to open the 
 - Choose smart hide, auto-hide or always visible. Fullscreen suppression is available in settings.
 - Windows Start is the default. Turn on **Use the dock launcher instead of Windows Start** for pinned shortcuts, a full-width application list and keyboard search.
 
-![Optional launcher with pinned shortcuts and app list](images/launcher.png)
+![Optional launcher with pinned shortcuts and app list](images/launcher.gif)
 
-The previews above use sample apps and media.
+These animations use the mod's renderer with sample apps, media and simulated input.
 
 ## Install
 
